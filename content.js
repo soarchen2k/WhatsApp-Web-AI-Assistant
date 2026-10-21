@@ -3114,6 +3114,14 @@ class WhatsAppAI {
         </div>
       `;
 
+      const today = new Date();
+      const todayDate = [
+        today.getFullYear(),
+        String(today.getMonth() + 1).padStart(2, '0'),
+        String(today.getDate()).padStart(2, '0')
+      ].join('-');
+      modal.querySelector('#export-end-date').value = todayDate;
+
       const close = result => {
         if (document.body.contains(modal)) document.body.removeChild(modal);
         resolve(result);
