@@ -6,7 +6,7 @@ A Chrome extension that exports WhatsApp Web conversations and generates AI resp
 
 ## Features
 
-- 📤 **Date-range exports**: Select a start and end date, automatically load only the required history, and download an HTML ZIP with images/videos or a Word document with images
+- 📤 **Date-range exports**: Select a start and end date, automatically load only the required history, and export an HTML ZIP with original PDF/document attachments, images, videos, audio, and multi-item albums where retrievable, or a Word document with images only
 - 🤖 **AI Response Generation**: Generate contextually appropriate responses using Gemini 3.5 Flash or DeepSeek V4
 - ⚙️ **Custom System Instructions**: Personalize AI behavior with custom instructions and presets
 - ✨ **Smart Integration**: Insert AI-generated responses directly into WhatsApp's message input
@@ -46,10 +46,25 @@ A Chrome extension that exports WhatsApp Web conversations and generates AI resp
 3. Select "Export Conversation"
 4. Optionally select both a start and end date. The extension loads backward to the start date, caches media in range, and restores your reading position
 5. Choose an export format:
-   - **HTML Archive** downloads a ZIP containing `index.html` and its image/video files
-   - **Word Document** downloads a `.docx` with images only; videos are excluded
+   - **HTML Archive** downloads a ZIP containing `index.html` and retrievable original attachments, including received PDF/document files, images, videos, audio, and individual items from multi-item albums. Unavailable attachments and incomplete albums are marked in the archive
+   - **Word Document** downloads a `.docx` with images only; videos, files, and audio are excluded
 
 The exported file records both the selected date range and the timestamps of the first and last matching messages. If a selected day has no messages, the archive naturally begins with the next day that does.
+
+**v1.6.8 export fixes**
+
+- Original attachments now come from WhatsApp Web’s own local stores first: the `model-storage` IndexedDB metadata identifies every document (including PDFs you sent), and the decrypted `lru-media-array-buffer-cache` provides the exact bytes. Preview/direct-download card recovery remains as a fallback.
+- Album members are read from WhatsApp’s `message-association` table, so all hidden `+N` items are exported even when the gallery viewer does not open or cannot navigate back to its first item. A failed gallery rewind now keeps the reachable items instead of discarding the whole album.
+- Document cards are detected by filename/icon/title as well as `data-testid`, and the page thumbnail inside a PDF/DOCX card is never exported as an image. Cards without stable test ids are matched by filename and position.
+- ZIP `attachments.json` records actual failure reasons/stages; `export-info.json` includes the extension version and release summary.
+
+The local-store path was verified against a real WhatsApp Web profile: received and outgoing PDFs, DOCX files, and all available album members were recovered with their original sizes and valid PDF headers. Retrieval remains best effort when WhatsApp has evicted an original from its cache or changed its private storage layout.
+
+**v1.6.9 evicted-media recovery**
+
+- If WhatsApp has already evicted an original from its decrypted cache, the exporter now downloads the encrypted original from the signed `deprecatedMms3Url`/`directPath` stored in `model-storage` and decrypts it locally with the message `mediaKey` (HKDF-SHA256, AES-256-CBC, HMAC-SHA256). The encrypted hash, decrypted SHA-256, and byte size are all checked against the message record.
+- This recovers media that previously had no local copy at all, including the 24-second album video in the reference chat (3,824,580 bytes, 24.65 s, `video/mp4`).
+- The CDN link is signed and normally valid for about 30 days. An expired link, deleted media, or changed WhatsApp media format can still make an item unavailable; it is then reported in `attachments.json`.
 
 ### Generating AI Responses
 
@@ -111,13 +126,17 @@ document.querySelectorAll('[data-testid="msg-container"]')
 - ✅ Individual chats
 - ✅ Message timestamps
 - ✅ Sender identification
+- ✅ Multi-item image/video albums in HTML ZIP exports, with incomplete albums marked
 - ✅ Images in HTML ZIP and Word exports
 - ✅ Videos in HTML ZIP exports
-- ⚠️ Word exports intentionally exclude videos
+- ⚠️ Original PDF/document and audio attachments in HTML ZIP are included when retrievable; unavailable attachments are marked
+- ⚠️ Word exports contain images only; videos, files, and audio are excluded
 
 ## Privacy & Security
 
 - Message capture, caching, and formatting happen locally in your browser
+- To recover original PDFs/documents and every album member, the extension reads WhatsApp Web’s own local `model-storage` metadata and decrypted `lru-media-array-buffer-cache` on `web.whatsapp.com`. These reads never leave the device and never modify WhatsApp’s stores
+- When an original is no longer in that local cache, the extension may download its encrypted bytes from WhatsApp’s signed CDN URL on `*.whatsapp.net` and decrypt them locally with the message media key; the resulting file is only used for your export and is never uploaded
 - API keys are stored on this device in Chrome local storage; browser extension storage is not encrypted, so protect access to your browser profile
 - The 50-message AI context, plus up to three recent images for Gemini, is sent only when you explicitly request an AI response
 - **What is written to disk (all plaintext, unencrypted)**:
@@ -133,10 +152,11 @@ document.querySelectorAll('[data-testid="msg-container"]')
 whatsapp-web-ai/
 ├── manifest.json          # Extension configuration
 ├── content.js             # Source for WhatsApp integration and UI
-├── media-hook.js          # Narrow MAIN-world bridge for decrypted video Blobs
+├── media-hook.js          # MAIN-world bridge for decrypted media Blobs and cache responses
 ├── dist/content.js        # Built content script loaded by the manifest (generated by `npm run build`, not committed)
-├── scripts/               # Build, package, and media-hook tests
+├── scripts/               # Build, package, and media/extraction tests
 ├── src/cache-policy.mjs   # Pure cache quota and eviction policy
+├── src/media-policy.mjs   # Attachment kind, rendition, and filename policy
 ├── styles.css             # UI styling
 ├── popup.html             # Extension popup interface
 ├── popup.js               # Popup functionality

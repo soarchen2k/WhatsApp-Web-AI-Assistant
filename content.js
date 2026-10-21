@@ -10,6 +10,7 @@ import {
   getSerializedByteLength,
   planMediaEvictions
 } from './src/cache-policy.mjs';
+import { chooseBestAttachmentRenditions, inferAttachmentKind, safeAttachmentFilename } from './src/media-policy.mjs';
 
 // Content script that runs on WhatsApp Web
 // Prevent multiple injections
@@ -67,7 +68,24 @@ class WhatsAppAI {
     this.videoCaptureSequence = 0;
     this.videoBlobCache = new Map();
     this.historyVideoCaptureAttempts = new Map();
+    this.mediaAttachmentKeys = new WeakMap();
+    this.mediaAttachmentSequence = 0;
     this.mediaDatabasePromise = null;
+    // WhatsApp keeps the decrypted original of every locally available
+    // message in its own IndexedDB metadata store and a Cache API store. Those
+    // two stores are authoritative: unlike the rendered bubble, they still
+    // expose PDF/DOCX files, every member of a media album, and messages whose
+    // DOM node has already been recycled by the virtual list.
+    this.whatsappModelDb = null;
+    this.whatsappModelDbPromise = null;
+    this.whatsappModelDbDisabled = false;
+    this.whatsappModelDbRetryAt = 0;
+    this.whatsappRecordCache = new Map();
+    this.whatsappAlbumCache = new Map();
+    this.whatsappMediaCachePromise = null;
+    this.whatsappMediaCacheDisabled = false;
+    this.whatsappMediaCacheRetryAt = 0;
+    this.whatsappDecryptedMediaCache = new Map();
     this.cacheStorageWarningsShown = new Set();
     this.shortDateOrder = null;
     this.setupMediaCaptureBridge();
@@ -80,37 +98,36 @@ class WhatsAppAI {
       const message = event.data;
       if (!message || message.source !== MEDIA_HOOK_SOURCE) return;
 
+      if (message.type === 'capture-ready') {
+        const ready = this.pendingCaptureContexts?.get(message.contextKey);
+        if (ready) { this.pendingCaptureContexts.delete(message.contextKey); ready(); }
+        return;
+      }
       if (message.type === 'hook-ready') {
         this.mediaHookReady = true;
         return;
       }
 
+      // Capture replies are request-scoped; unsolicited prefetch announcements
+      // must not overwrite a verified attachment in the cache.
       // The MAIN-world hook sees WhatsApp's decrypted Blob before its temporary
       // object URL is revoked. Retain context-tagged videos immediately instead
       // of relying solely on a second /stream/video request, which is not
       // consistently reusable for every historical message.
-      if (message.type === 'video-available') {
-        if (message.contextKey && message.blob instanceof Blob && message.blob.size >= 128) {
-          this.videoBlobCache.set(message.contextKey, {
-            blob: message.blob,
-            src: message.url || '',
-            mimeType: message.mimeType || message.blob.type || 'video/mp4'
-          });
-        }
-        return;
-      }
+      if (message.type === 'video-available' || message.type === 'attachment-available') return;
 
-      if (message.type !== 'video-blob' || !message.requestId) return;
+      if (!['video-blob', 'attachment-blob'].includes(message.type) || !message.requestId) return;
       const pending = this.pendingVideoCaptureRequests.get(message.requestId);
-      if (!pending) return;
+      if (!pending || (pending.kind && (message.type !== 'attachment-blob' || message.kind !== pending.kind || message.contextKey !== pending.contextKey))) return;
       this.pendingVideoCaptureRequests.delete(message.requestId);
       clearTimeout(pending.timer);
 
-      if (message.blob instanceof Blob && message.blob.size >= 128) {
+      if (message.blob instanceof Blob && message.blob.size >= (pending.kind === 'file' ? 1 : 128)) {
         pending.resolve({
           blob: message.blob,
           src: message.url || '',
-          mimeType: message.mimeType || message.blob.type || 'video/mp4'
+          mimeType: message.mimeType || message.blob.type || (message.type === 'video-blob' ? 'video/mp4' : ''),
+          filename: message.filename || ''
         });
       } else {
         pending.resolve(null);
@@ -263,19 +280,635 @@ class WhatsAppAI {
   }
 
   getPersistentMessageKey(message, chatId = message?.chatId || this.chatId) {
-    if (message?.persistentMessageKey) return message.persistentMessageKey;
-    const identity = message?.messageId
-      ? `id:${message.messageId}`
-      : [message?.timestamp, message?.sender, String(message?.text || '').replace(/\s+/g, ' ').trim()]
-          .map(value => String(value || ''))
-          .join('|');
-    const key = `${chatId || 'no-chat'}|${identity}`;
+    const chatKey = chatId || 'no-chat';
+    const savedKey = message?.persistentMessageKey;
+    // Legacy fallbacks lacked media identity and must not be reused.
+    if (savedKey && (savedKey.startsWith(chatKey + '|id:') || savedKey.startsWith(chatKey + '|fallback:v2:'))) return savedKey;
+    const domId = message?.element instanceof Element ? this.getStableMessageId(message.element) : '';
+    const identity = message?.messageId || domId
+      ? 'id:' + (message.messageId || domId)
+      : 'fallback:v2:' + this.hashMediaIdentity(this.createMessageId(message));
+    const key = chatKey + '|' + identity;
     if (message) message.persistentMessageKey = key;
     return key;
   }
 
+
+  hashMediaIdentity(value) {
+    let hash = 2166136261;
+    for (const character of String(value)) hash = Math.imul(hash ^ character.charCodeAt(0), 16777619);
+    return (hash >>> 0).toString(36) + '-' + String(value).length;
+  }
+
+  getPersistentMediaIdentity(media, index = null) {
+    if (media?.stableAttachmentId) return 'id:' + this.hashMediaIdentity(media.stableAttachmentId);
+    if (media?.kind !== 'image') {
+      const filename = String(media?.filename || '').trim().toLowerCase();
+      if (filename) return 'filename:' + this.hashMediaIdentity(filename) + (Number.isInteger(index) ? '|index:' + index : '');
+      if (Number.isInteger(index)) return 'index:' + index;
+      const source = String(media?.src || '');
+      if (source && !/^(?:blob:|persistent:)/i.test(source)) return 'src:' + this.hashMediaIdentity(source);
+      if (media?.attachmentKey) return 'attachment:' + this.hashMediaIdentity(media.attachmentKey);
+    }
+    if (media?.src && !String(media.src).startsWith('persistent:')) return 'src:' + this.hashMediaIdentity(media.src);
+    if (media?.attachmentKey) return 'attachment:' + this.hashMediaIdentity(media.attachmentKey);
+    return 'index:' + index;
+  }
+
+  getMediaScopedIdentity(media, index = null) {
+    return (media?.role || 'attachment') + ':' + (media?.kind || 'unknown') + ':' +
+      this.getPersistentMediaIdentity(media, index);
+  }
+
+  async settleWithin(promise, timeoutMs, fallback = null) {
+    let timer = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise(resolve => { timer = setTimeout(() => resolve(fallback), timeoutMs); })
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  getWhatsAppChatJid() {
+    const chatId = String(this.chatId || '');
+    return chatId.startsWith('id:') ? chatId.slice(3) : '';
+  }
+
+  getWhatsAppMediaKind(record) {
+    const type = String(record?.type || '').toLowerCase();
+    if (type === 'document') return 'file';
+    if (['image', 'sticker'].includes(type)) return 'image';
+    if (['video', 'gif'].includes(type)) return 'video';
+    if (['ptt', 'audio', 'voice'].includes(type)) return 'audio';
+    return '';
+  }
+
+  canDirectDownloadWhatsAppMedia(media) {
+    const mediaKey = media?.mediaKey || media?.localMediaKey;
+    const url = media?.deprecatedMms3Url || media?.localMmsUrl ||
+      media?.directPath || media?.localDirectPath;
+    return Boolean(mediaKey && url);
+  }
+
+  normalizeWhatsAppMediaFilename(record) {
+    return String(record?.filename || '')
+      .normalize('NFC')
+      .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  compactWhatsAppMessageRecord(record) {
+    if (!record) return null;
+    return {
+      id: record.id,
+      internalId: record.internalId,
+      type: record.type,
+      filename: record.filename,
+      mimetype: record.mimetype,
+      filehash: record.filehash,
+      encFilehash: record.encFilehash,
+      mediaKey: record.mediaKey,
+      directPath: record.directPath,
+      deprecatedMms3Url: record.deprecatedMms3Url,
+      size: record.size,
+      pageCount: record.pageCount,
+      width: record.width,
+      height: record.height,
+      duration: record.duration,
+      t: record.t,
+      from: record.from,
+      to: record.to,
+      author: record.author,
+      messageRangeIndex: record.messageRangeIndex
+    };
+  }
+
+  getWhatsAppMessageStanza(value, chatJid = '') {
+    let key = String(value || '').trim().replace(/^id:/, '');
+    if (!key) return '';
+    if (/^(?:true|false)_/.test(key)) {
+      key = key.replace(/^(?:true|false)_/, '');
+      if (chatJid && key.startsWith(chatJid + '_')) key = key.slice(chatJid.length + 1);
+      else if (!chatJid) key = key.split('_').slice(1).join('_'); // drop an unknown chat JID
+      return key.split('_')[0] || '';
+    }
+    return key;
+  }
+
+  async getWhatsAppModelDatabase() {
+    if (this.whatsappModelDb?.objectStoreNames?.contains('message')) return this.whatsappModelDb;
+    if (this.whatsappModelDbDisabled) {
+      if (Date.now() < (this.whatsappModelDbRetryAt || 0)) return null;
+      // WhatsApp creates these stores lazily during login. A provisional miss
+      // must not disable local media recovery for the rest of the session.
+      this.whatsappModelDbDisabled = false;
+      this.whatsappModelDbPromise = null;
+    }
+    if (typeof indexedDB === 'undefined') return null;
+    if (this.whatsappModelDbPromise) return this.whatsappModelDbPromise;
+    this.whatsappModelDbPromise = (async () => {
+      try {
+        if (typeof indexedDB.databases === 'function') {
+          const databases = await this.settleWithin(indexedDB.databases(), 1500, null);
+          if (Array.isArray(databases) &&
+              !databases.some(database => database?.name === 'model-storage')) {
+            // Never create an empty model-storage before WhatsApp does.
+            this.whatsappModelDbDisabled = true;
+            this.whatsappModelDbRetryAt = Date.now() + 30000;
+            return null;
+          }
+        }
+        const database = await this.settleWithin(new Promise((resolve, reject) => {
+          const request = indexedDB.open('model-storage');
+          request.onupgradeneeded = () => {
+            // Never create or migrate WhatsApp's database on its behalf.
+            try { request.transaction?.abort?.(); } catch (_) { /* ignore */ }
+          };
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error || new Error('WhatsApp model storage is unavailable'));
+          request.onblocked = () => reject(new Error('WhatsApp model storage is blocked'));
+        }), 4000, null);
+        if (!database?.objectStoreNames?.contains('message')) {
+          try { database?.close?.(); } catch (_) { /* ignore */ }
+          this.whatsappModelDbDisabled = true;
+          this.whatsappModelDbRetryAt = Date.now() + 30000;
+          return null;
+        }
+        this.whatsappModelDb = database;
+        this.whatsappModelDbDisabled = false;
+        this.whatsappModelDbRetryAt = 0;
+        database.onversionchange = () => {
+          try { database.close(); } catch (_) { /* ignore */ }
+          this.whatsappModelDb = null;
+          this.whatsappModelDbPromise = null;
+          this.whatsappRecordCache.clear();
+          this.whatsappAlbumCache.clear();
+        };
+        return database;
+      } catch (error) {
+        console.debug('WhatsApp local media metadata is unavailable:', error);
+        this.whatsappModelDbDisabled = true;
+        this.whatsappModelDbRetryAt = Date.now() + 30000;
+        return null;
+      }
+    })();
+    return this.whatsappModelDbPromise;
+  }
+
+  idbRequest(request, timeoutMs = 4000) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WhatsApp IndexedDB request timed out')), timeoutMs);
+      request.onsuccess = () => { clearTimeout(timer); resolve(request.result); };
+      request.onerror = () => { clearTimeout(timer); reject(request.error || new Error('WhatsApp IndexedDB request failed')); };
+    });
+  }
+
+  async findWhatsAppMessageByScan(stanza) {
+    if (!stanza) return null;
+    const database = await this.getWhatsAppModelDatabase();
+    if (!database) return null;
+    const store = database.transaction('message', 'readonly').objectStore('message');
+    return this.settleWithin(new Promise(resolve => {
+      let visited = 0;
+      const request = store.openCursor();
+      request.onerror = () => resolve(null);
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor || visited++ > 20000) { resolve(null); return; }
+        const value = cursor.value;
+        if (String(value?.id || '').toLowerCase().includes('_' + String(stanza).toLowerCase() + '_')) {
+          resolve(value);
+          return;
+        }
+        cursor.continue();
+      };
+    }), 5000, null);
+  }
+
+  async findWhatsAppMessageRecord(message) {
+    const database = await this.getWhatsAppModelDatabase();
+    if (!database) return null;
+    const domId = message?.element instanceof Element ? this.getStableMessageId(message.element) : '';
+    const rawKey = String(message?.messageId || domId || '').trim().replace(/^id:/, '');
+    if (!rawKey) return null;
+    const chatJid = this.getWhatsAppChatJid();
+    const stanza = this.getWhatsAppMessageStanza(rawKey, chatJid);
+    if (!stanza) return null;
+
+    // A full WhatsApp message id is keyed directly; that is the fastest path.
+    if (/^(?:true|false)_/.test(rawKey)) {
+      try {
+        const record = await this.idbRequest(database.transaction('message', 'readonly').objectStore('message').get(rawKey));
+        if (record) return record;
+      } catch (_) { /* fall through to the key range lookup */ }
+    }
+
+    if (chatJid) {
+      const directions = message?.type === 'outgoing' ? ['true', 'false'] : ['false', 'true'];
+      for (const direction of directions) {
+        const lower = direction + '_' + chatJid + '_' + stanza + '_';
+        const upper = lower + '\uffff';
+        try {
+          const range = IDBKeyRange.bound(lower, upper);
+          const records = await this.idbRequest(database.transaction('message', 'readonly').objectStore('message').getAll(range));
+          if (records?.length) return records[0];
+        } catch (error) {
+          console.debug('Unable to query WhatsApp message by key range:', error);
+        }
+      }
+      // A chat-list JID can differ from the record's serialized chat JID after
+      // WhatsApp's LID migration. Stanza ids are unique, so use them as the
+      // final fallback rather than giving up on the document.
+      return this.findWhatsAppMessageByScan(stanza);
+    }
+    return this.findWhatsAppMessageByScan(stanza);
+  }
+
+  async getWhatsAppMessageRecord(message) {
+    const domId = message?.element instanceof Element ? this.getStableMessageId(message.element) : '';
+    const key = String(message?.messageId || domId || '').trim().replace(/^id:/, '');
+    if (!key) return null;
+    const cacheKey = String(this.chatId || '') + '|' + key;
+    if (this.whatsappRecordCache.has(cacheKey)) return this.whatsappRecordCache.get(cacheKey);
+    const pending = this.findWhatsAppMessageRecord(message).catch(error => {
+      console.debug('Unable to resolve WhatsApp message metadata:', error);
+      return null;
+    });
+    this.whatsappRecordCache.set(cacheKey, pending);
+    const record = this.compactWhatsAppMessageRecord(await pending);
+    this.whatsappRecordCache.set(cacheKey, record);
+    return record;
+  }
+
+  async getWhatsAppAlbumMembers(record) {
+    if (!record?.id || record.type !== 'album') return [];
+    if (this.whatsappAlbumCache.has(record.id)) return this.whatsappAlbumCache.get(record.id);
+    const database = await this.getWhatsAppModelDatabase();
+    if (!database) return [];
+    const pending = (async () => {
+      let associations = [];
+      try {
+        associations = await this.idbRequest(database.transaction('message-association', 'readonly')
+          .objectStore('message-association').index('parentMsgKey').getAll(record.id));
+      } catch (error) {
+        console.debug('Unable to read WhatsApp album associations:', error);
+      }
+      let keys = (associations || [])
+        .filter(association => !association.associationType || /album/i.test(String(association.associationType)))
+        .map(association => association.msgKey)
+        .filter(Boolean);
+      if (!keys.length) {
+        try {
+          const history = await this.idbRequest(database.transaction('message-history', 'readonly')
+            .objectStore('message-history').index('parentMsgKey').getAll(record.id));
+          keys = (history || []).map(item => item.msgKey).filter(Boolean);
+        } catch (_) { /* older WhatsApp builds may not expose this store */ }
+      }
+      keys = [...new Set(keys)];
+      if (!keys.length) return [];
+      const transaction = database.transaction('message', 'readonly');
+      const store = transaction.objectStore('message');
+      // Queue every get before yielding so the transaction stays active.
+      const requests = keys.map(key => this.idbRequest(store.get(key)));
+      const records = (await Promise.all(requests))
+        .filter(Boolean)
+        .map(record => this.compactWhatsAppMessageRecord(record));
+      records.sort((first, second) =>
+        (Number(first.t) || 0) - (Number(second.t) || 0) ||
+        String(first.id || '').localeCompare(String(second.id || ''))
+      );
+      return records;
+    })().catch(error => {
+      console.debug('Unable to read WhatsApp album members:', error);
+      return [];
+    });
+    this.whatsappAlbumCache.set(record.id, pending);
+    const members = await pending;
+    this.whatsappAlbumCache.set(record.id, members);
+    return members;
+  }
+
+  createWhatsAppLocalMediaItem(record, kind, index, extra = {}) {
+    const filehash = String(record?.filehash || '');
+    const filename = this.normalizeWhatsAppMediaFilename(record);
+    const identity = filehash || String(record?.id || '');
+    return {
+      kind,
+      role: 'attachment',
+      index,
+      filename,
+      mimeType: String(record?.mimetype || '').split(';', 1)[0].trim().toLowerCase(),
+      src: 'whatsapp-cache:' + identity,
+      localFilehash: filehash,
+      localEncFilehash: String(record?.encFilehash || ''),
+      localMediaKey: String(record?.mediaKey || ''),
+      localDirectPath: String(record?.directPath || ''),
+      localMmsUrl: String(record?.deprecatedMms3Url || ''),
+      localSize: Number(record?.size) || 0,
+      attachmentKey: 'wa:' + identity,
+      stableAttachmentId: 'wa:' + identity,
+      renditionGroupId: kind + ':index:' + index,
+      requiresDownload: true,
+      ...extra
+    };
+  }
+
+  async getWhatsAppLocalMedia(message) {
+    if (this.whatsappModelDbDisabled || typeof indexedDB === 'undefined') return null;
+    if (!message?.mediaHint && !message?.media?.length && !message?.mediaRefs?.length &&
+        !message?.exportMedia?.length && !message?.albumManifest?.expected) return null;
+    const record = await this.getWhatsAppMessageRecord(message);
+    if (!record) return null;
+    if (record.type === 'album') {
+      const members = await this.getWhatsAppAlbumMembers(record);
+      if (!members.length) return null;
+      const indexes = { image: 0, video: 0, audio: 0, file: 0 };
+      const items = [];
+      for (const member of members) {
+        const kind = this.getWhatsAppMediaKind(member);
+        if (!kind || !member.filehash) continue;
+        const index = indexes[kind] || 0;
+        indexes[kind] = index + 1;
+        items.push(this.createWhatsAppLocalMediaItem(member, kind, index, {
+          isAlbumItem: true,
+          albumPosition: items.length
+        }));
+      }
+      if (!items.length) return null;
+      // If every member has been evicted from WhatsApp's decrypted cache and
+      // no member carries a media key/direct URL, the rendered gallery remains
+      // the only usable source.
+      const cachedSamples = await Promise.all(items.map(item =>
+        this.hasWhatsAppCachedMedia(item.localFilehash)
+      ));
+      const canDownload = items.some(item => this.canDirectDownloadWhatsAppMedia(item));
+      if (!cachedSamples.some(Boolean) && !canDownload) return null;
+      return {
+        authoritative: true,
+        kind: 'album',
+        mediaHint: items.some(item => item.kind === 'video') ? 'video' : 'image',
+        items,
+        albumSummary: {
+          expected: items.length,
+          observed: items.length,
+          captured: 0,
+          skipped: 0,
+          complete: false,
+          reason: '',
+          badgeText: '',
+          source: 'indexeddb'
+        }
+      };
+    }
+    const kind = this.getWhatsAppMediaKind(record);
+    if (!kind || !record.filehash) return null;
+    const item = this.createWhatsAppLocalMediaItem(record, kind, 0);
+    // Images and videos are only authoritative when the decrypted original is
+    // actually present. If WhatsApp evicted it, the rendered bubble remains a
+    // better source than a media descriptor with no bytes.
+    if (kind === 'image' || kind === 'video') {
+      // Check for the entry without materializing the body. Full videos can be
+      // large and collectMediaAssets reads the bytes only when they are needed.
+      // If the decrypted cache was evicted, the signed CDN URL plus media key
+      // can still retrieve and decrypt the original.
+      const cached = await this.hasWhatsAppCachedMedia(record.filehash);
+      if (!cached && !this.canDirectDownloadWhatsAppMedia(item)) {
+        return { authoritative: false, kind, items: [], record };
+      }
+      return { authoritative: true, kind, mediaHint: kind, items: [item] };
+    }
+    return { authoritative: true, kind, mediaHint: kind, items: [item] };
+  }
+
+  async getWhatsAppMediaCache() {
+    if (this.whatsappMediaCachePromise) return this.whatsappMediaCachePromise;
+    if (this.whatsappMediaCacheDisabled) {
+      if (Date.now() < (this.whatsappMediaCacheRetryAt || 0)) return null;
+      this.whatsappMediaCacheDisabled = false;
+      this.whatsappMediaCachePromise = null;
+    }
+    if (typeof caches === 'undefined') return null;
+    const pending = (async () => {
+      try {
+        const names = await this.settleWithin(caches.keys(), 2000, []);
+        const preferred = ['lru-media-array-buffer-cache'].concat(
+          (names || []).filter(name => /lru-media.*array-buffer|media.*array-buffer/i.test(name))
+        );
+        for (const name of preferred) {
+          if (!names.includes(name)) continue;
+          return await caches.open(name);
+        }
+        return null;
+      } catch (error) {
+        console.debug('Unable to open the WhatsApp media cache:', error);
+        return null;
+      }
+    })();
+    this.whatsappMediaCachePromise = pending;
+    const cache = await pending;
+    if (!cache) {
+      // WhatsApp may create the cache after the first message is opened. Do
+      // not pin a permanent miss, but do throttle repeated empty lookups.
+      this.whatsappMediaCachePromise = null;
+      this.whatsappMediaCacheDisabled = true;
+      this.whatsappMediaCacheRetryAt = Date.now() + 30000;
+    } else {
+      this.whatsappMediaCacheDisabled = false;
+      this.whatsappMediaCacheRetryAt = 0;
+    }
+    return cache;
+  }
+
+  async findWhatsAppCachedResponse(filehash) {
+    if (!filehash) return null;
+    const cache = await this.getWhatsAppMediaCache();
+    if (!cache) return null;
+    const expected = 'https://_media_cache_v2_.whatsapp.com/lru-media-array-buffer-cache_' + encodeURIComponent(filehash);
+    try {
+      let response = await this.settleWithin(cache.match(expected), 5000, null);
+      if (!response) {
+        // Older cache entries can use a slightly different URL escaping. The
+        // cache is small, so compare the decoded hash once instead of guessing.
+        const keys = await this.settleWithin(cache.keys(), 3000, []);
+        const match = (keys || []).find(request => {
+          const url = String(request?.url || '');
+          const marker = 'lru-media-array-buffer-cache_';
+          const position = url.lastIndexOf(marker);
+          if (position < 0) return false;
+          try {
+            return decodeURIComponent(url.slice(position + marker.length)) === filehash;
+          } catch (_) {
+            return false;
+          }
+        });
+        if (match) response = await this.settleWithin(cache.match(match), 5000, null);
+      }
+      return response || null;
+    } catch (error) {
+      console.debug('Unable to locate WhatsApp decrypted media cache entry:', error);
+      return null;
+    }
+  }
+
+  async hasWhatsAppCachedMedia(filehash) {
+    const response = await this.findWhatsAppCachedResponse(filehash);
+    if (!response) return false;
+    // Existence checks must not leave a cache response body stream open.
+    try { await response.body?.cancel?.(); } catch (_) { /* ignore */ }
+    return true;
+  }
+
+  async readWhatsAppCachedMedia(filehash, mimeType = '') {
+    const response = await this.findWhatsAppCachedResponse(filehash);
+    if (!response) return null;
+    try {
+      const blob = await response.blob();
+      if (!(blob instanceof Blob) || !blob.size) return null;
+      return mimeType && blob.type !== mimeType
+        ? new Blob([blob], { type: String(mimeType).split(';', 1)[0].trim().toLowerCase() })
+        : blob;
+    } catch (error) {
+      console.debug('Unable to read WhatsApp decrypted media cache:', error);
+      return null;
+    }
+  }
+
+  base64ToBytes(value) {
+    const binary = atob(String(value || ''));
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+    return bytes;
+  }
+
+  async sha256Base64(bytes) {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    let binary = '';
+    for (const byte of digest) binary += String.fromCharCode(byte);
+    return btoa(binary);
+  }
+
+  getWhatsAppMediaKeyInfo(media) {
+    const kind = media?.kind || inferAttachmentKind(media);
+    if (kind === 'video') return 'WhatsApp Video Keys';
+    if (kind === 'image') return 'WhatsApp Image Keys';
+    if (kind === 'audio') return 'WhatsApp Audio Keys';
+    return 'WhatsApp Document Keys';
+  }
+
+  async decryptWhatsAppMediaBytes(encryptedBytes, media) {
+    if (typeof crypto === 'undefined' || !crypto.subtle) {
+      throw new Error('WebCrypto is unavailable');
+    }
+    const encrypted = encryptedBytes instanceof Uint8Array ? encryptedBytes : new Uint8Array(encryptedBytes);
+    if (encrypted.length < 26) throw new Error('Encrypted WhatsApp media is too short');
+    const mediaKey = this.base64ToBytes(media.localMediaKey || media.mediaKey);
+    if (mediaKey.length !== 32) throw new Error('Invalid WhatsApp media key');
+    const hkdfKey = await crypto.subtle.importKey('raw', mediaKey, 'HKDF', false, ['deriveBits']);
+    const expanded = new Uint8Array(await crypto.subtle.deriveBits({
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: new Uint8Array(32),
+      info: new TextEncoder().encode(this.getWhatsAppMediaKeyInfo(media))
+    }, hkdfKey, 112 * 8));
+    const iv = expanded.slice(0, 16);
+    const cipherKey = expanded.slice(16, 48);
+    const macKey = expanded.slice(48, 80);
+    const ciphertext = encrypted.subarray(0, encrypted.length - 10);
+    const mac = encrypted.subarray(encrypted.length - 10);
+    const macInput = new Uint8Array(iv.length + ciphertext.length);
+    macInput.set(iv);
+    macInput.set(ciphertext, iv.length);
+    const hmacKey = await crypto.subtle.importKey('raw', macKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const signature = new Uint8Array(await crypto.subtle.sign('HMAC', hmacKey, macInput));
+    for (let index = 0; index < 10; index++) {
+      if (signature[index] !== mac[index]) throw new Error('WhatsApp media MAC verification failed');
+    }
+    const aesKey = await crypto.subtle.importKey('raw', cipherKey, { name: 'AES-CBC' }, false, ['decrypt']);
+    const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, aesKey, ciphertext));
+    if (media.localSize && plain.byteLength !== Number(media.localSize)) {
+      throw new Error('WhatsApp media size mismatch');
+    }
+    if (media.localFilehash && await this.sha256Base64(plain) !== media.localFilehash) {
+      throw new Error('WhatsApp media hash mismatch');
+    }
+    return plain;
+  }
+
+  cacheWhatsAppDecryptedMedia(key, blob) {
+    if (!key || !(blob instanceof Blob)) return;
+    if (!this.whatsappDecryptedMediaCache) this.whatsappDecryptedMediaCache = new Map();
+    this.whatsappDecryptedMediaCache.set(key, blob);
+    let totalBytes = 0;
+    for (const value of this.whatsappDecryptedMediaCache.values()) totalBytes += value.size || 0;
+    while (this.whatsappDecryptedMediaCache.size > 8 || totalBytes > MEDIA_CACHE_TOTAL_BUDGET_BYTES) {
+      const oldestKey = this.whatsappDecryptedMediaCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.whatsappDecryptedMediaCache.get(oldestKey);
+      this.whatsappDecryptedMediaCache.delete(oldestKey);
+      totalBytes -= oldest?.size || 0;
+    }
+  }
+
+  async downloadWhatsAppMediaDirect(media) {
+    if (!this.canDirectDownloadWhatsAppMedia(media) ||
+        typeof fetch === 'undefined' || typeof crypto === 'undefined' || !crypto.subtle) return null;
+    const hasFullUrl = Boolean(media.localMmsUrl);
+    let url = String(media.localMmsUrl || media.localDirectPath || '');
+    if (!/^https?:\/\//i.test(url)) {
+      url = 'https://mmg.whatsapp.net' + (url.startsWith('/') ? url : '/' + url);
+    }
+    if (!hasFullUrl && !/[?&]mms3=/.test(url)) {
+      url += (url.includes('?') ? '&' : '?') + 'mms3=true';
+    }
+    if (!/^https:\/\/(?:[a-z0-9-]+\.)*whatsapp\.net(?::\d+)?\//i.test(url)) {
+      console.debug('Refusing to download WhatsApp media from an unexpected host:', url);
+      return null;
+    }
+    const cacheKey = String(media.localFilehash || media.localEncFilehash || url);
+    const cachedBlob = this.whatsappDecryptedMediaCache?.get(cacheKey);
+    if (cachedBlob instanceof Blob) return cachedBlob;
+    const controller = new AbortController();
+    // Expired signed URLs usually fail immediately; a bounded wait still
+    // allows a moderately large original on a slow connection.
+    const timeout = setTimeout(() => controller.abort(), 25000);
+    try {
+      const response = await fetch(url, {
+        credentials: 'omit',
+        cache: 'no-store',
+        referrerPolicy: 'no-referrer',
+        signal: controller.signal
+      });
+      if (!response.ok) throw new Error(`WhatsApp media download failed with ${response.status}`);
+      const length = Number(response.headers?.get?.('content-length'));
+      if (Number.isFinite(length) && length > MEDIA_CACHE_MAX_ASSET_BYTES) {
+        throw new Error('WhatsApp media download exceeds the cache budget');
+      }
+      const encrypted = new Uint8Array(await response.arrayBuffer());
+      if (!encrypted.byteLength || encrypted.byteLength > MEDIA_CACHE_MAX_ASSET_BYTES) {
+        throw new Error('WhatsApp media download returned an invalid size');
+      }
+      if (media.localEncFilehash && await this.sha256Base64(encrypted) !== media.localEncFilehash) {
+        throw new Error('WhatsApp encrypted media hash mismatch');
+      }
+      const plain = await this.decryptWhatsAppMediaBytes(encrypted, media);
+      const mimeType = String(media.mimeType || '').split(';', 1)[0].trim().toLowerCase();
+      const blob = new Blob([plain], { type: mimeType || 'application/octet-stream' });
+      this.cacheWhatsAppDecryptedMedia(cacheKey, blob);
+      return blob;
+    } catch (error) {
+      console.debug('Unable to download and decrypt WhatsApp media directly:', error);
+      return null;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   getPersistentMediaSlot(media, role = 'attachment', index = 0) {
-    return `${role}|${media?.kind || 'unknown'}|${index}`;
+    return String(role) + '|' + (media?.kind || 'unknown') + '|' + this.getPersistentMediaIdentity(media, index);
   }
 
   async getPersistentMediaForMessage(message) {
@@ -304,6 +937,12 @@ class WhatsAppAI {
       kind: record.kind,
       role: record.role,
       index: record.index,
+      attachmentKey: record.attachmentKey || '',
+      stableAttachmentId: record.stableAttachmentId || '',
+      renditionGroupId: record.renditionGroupId || '',
+      isAlbumItem: Boolean(record.isAlbumItem),
+      albumPosition: record.albumPosition,
+      filename: record.filename || '',
       mimeType: record.mimeType,
       size: record.size,
       isVideoPoster: record.isVideoPoster
@@ -326,7 +965,7 @@ class WhatsAppAI {
   }
 
   async persistMediaAsset(message, media, blob, { role = 'attachment', index = 0 } = {}) {
-    if (!(blob instanceof Blob) || blob.size < 128 || !message) return null;
+    if (!(blob instanceof Blob) || blob.size < (media?.kind === 'file' ? 1 : 128) || !message) return null;
     if (blob.size > MEDIA_CACHE_MAX_ASSET_BYTES) {
       this.showCacheStorageWarning('warnMediaTooLarge');
       return null;
@@ -343,9 +982,15 @@ class WhatsAppAI {
         slot,
         role,
         index,
-        kind: media?.kind || (/^video\//i.test(blob.type) ? 'video' : 'image'),
-        mimeType: media?.mimeType || blob.type || '',
+        attachmentKey: media?.attachmentKey || '',
+        stableAttachmentId: media?.stableAttachmentId || '',
+        renditionGroupId: media?.renditionGroupId || '',
+        isAlbumItem: Boolean(media?.isAlbumItem),
+        albumPosition: media?.albumPosition,
+        kind: media?.kind || inferAttachmentKind({ mimeType: blob.type }) || 'file',
+        mimeType: blob.type || media?.mimeType || '',
         source: media?.src || '',
+        filename: media?.filename || '',
         size: blob.size,
         isVideoPoster: Boolean(media?.isVideoPoster),
         updatedAt: Date.now(),
@@ -428,6 +1073,10 @@ class WhatsAppAI {
       // pointers to records that no longer exist.
       let stripped = false;
       for (const message of this.messageCache.values()) {
+        if (message.albumManifest) {
+          message.albumManifest = { expected: message.albumManifest.expected, observed: 0, captured: 0, complete: false, items: [] };
+          stripped = true;
+        }
         if (Array.isArray(message.mediaRefs) && message.mediaRefs.length > 0) {
           message.mediaRefs = [];
           stripped = true;
@@ -472,6 +1121,7 @@ class WhatsAppAI {
       const dataToStore = Array.from(cache.entries()).map(([key, message]) => [key, {
         ...message,
         element: undefined,
+        mediaFingerprint: this.getMessageMediaFingerprint(message),
         media: [],
         // Blob URLs expire with the page, but WhatsApp's quoted-media preview
         // also includes a compact data:image source. Keep one bounded preview
@@ -562,6 +1212,9 @@ class WhatsAppAI {
       if (previousChatId && previousChatId !== nextChatId) {
         this.videoBlobCache.clear();
         this.historyVideoCaptureAttempts.clear();
+        this.whatsappRecordCache.clear();
+        this.whatsappAlbumCache.clear();
+        this.whatsappDecryptedMediaCache?.clear();
       }
       this.updateCacheIndicator();
       this.setupScrollMonitoring();
@@ -1016,10 +1669,18 @@ class WhatsAppAI {
   }
 
   getMediaHint(element) {
-    if (element.querySelector('[data-testid="video-content"], [data-testid="media-play"], [data-testid="msg-video"]')) {
+    const quoted = this.findQuotedMessageContainer(element);
+    const inQuote = node => Boolean(quoted && (node === quoted || quoted.contains(node)));
+    const has = selector => Array.from(element.querySelectorAll(selector)).some(node => !inQuote(node));
+    if (has('[data-testid="video-content"], [data-testid="media-play"], [data-testid="msg-video"], video')) {
       return 'video';
     }
-    if (element.querySelector('img, [style*="background-image"]')) return 'image';
+    if (has('audio, [data-testid*="audio" i], [data-testid*="voice" i], [data-icon="audio-download"]')) return 'audio';
+    // A document bubble is rendered around a thumbnail. Treat the file before
+    // its preview image so the MP4/JPEG never hides a PDF or DOCX.
+    if (this.getDownloadableAttachmentCards(element).some(card => !inQuote(card.node) && card.kind === 'file')) return 'file';
+    if (has('img, [style*="background-image"]')) return 'image';
+    if (has('[data-testid*="document" i], [data-testid*="file" i], a[download]')) return 'file';
     return '';
   }
 
@@ -1063,21 +1724,120 @@ class WhatsAppAI {
     return { sender, text, media, mediaHint };
   }
 
+  getAttachmentKey(node) {
+    const attachmentSelectors = '[data-attachment-id], [data-media-id], [data-testid="image-thumb"], [data-testid="video-content"], [data-testid="msg-video"], [data-testid="document-thumb"], [data-testid="document-message"], [data-testid="document-content"], [data-testid="audio-message"]';
+    const container = node.closest(attachmentSelectors) || node;
+    for (const attribute of ['data-attachment-id', 'data-media-id', 'data-id']) {
+      const value = container.getAttribute(attribute);
+      if (value) return 'id:' + value;
+    }
+    if (!this.mediaAttachmentKeys.has(container)) {
+      this.mediaAttachmentKeys.set(container, 'dom:' + this.mediaAttachmentSequence++);
+    }
+    return this.mediaAttachmentKeys.get(container);
+  }
+
+  extractAttachmentFilename(labels = []) {
+    const extensions = 'pdf|docx?|xlsx?|pptx?|csv|txt|rtf|odt|ods|odp|zip|rar|7z|tar|gz|json|epub|mp3|m4a|ogg|opus|wav|amr|mp4|mov|webm|mkv|avi';
+    // WhatsApp sometimes renders "file.pdf3 pages · PDF" with no separator.
+    // Reject a longer word (".pdfx") but accept digits/metadata glued to the end.
+    const pattern = new RegExp('([^<>:"/\\\\|?*\\n\\r]{1,200}?\\.(?:' + extensions + '))(?![a-zA-Z])', 'i');
+    for (const label of labels) {
+      const value = String(label || '')
+        .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+        .trim();
+      if (!value) continue;
+      for (const line of value.split(/\r?\n/).map(part => part.trim()).filter(Boolean)) {
+        const match = line.match(pattern);
+        if (!match) continue;
+        let filename = match[1].trim();
+        // WhatsApp prints "3 pages · 2 MB · PDF" in the same line on some
+        // builds. Keep only the text after the last metadata separator.
+        filename = filename.replace(/^.*[·•|]\s*/, '');
+        filename = filename.replace(/^(?:PDF|DOC|DOCX|XLS|XLSX|PPT|PPTX|TXT|CSV|ZIP|FILE)\s+(?=.*\.)/i, '');
+        filename = filename.replace(/^(?:download|télécharger|telecharger|open|ouvrir|save|enregistrer)\s+(?=.*\.)/i, '');
+        if (filename && !/^\.+$/.test(filename)) return filename.slice(0, 200);
+      }
+    }
+    return '';
+  }
+
+  getMimeTypeFromFilename(filename = '') {
+    const extension = String(filename).match(/\.([a-z0-9]{1,10})$/i)?.[1]?.toLowerCase() || '';
+    const types = {
+      pdf: 'application/pdf',
+      doc: 'application/msword',
+      docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      xls: 'application/vnd.ms-excel',
+      xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      ppt: 'application/vnd.ms-powerpoint',
+      pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      csv: 'text/csv', txt: 'text/plain', rtf: 'application/rtf',
+      odt: 'application/vnd.oasis.opendocument.text',
+      ods: 'application/vnd.oasis.opendocument.spreadsheet',
+      odp: 'application/vnd.oasis.opendocument.presentation',
+      zip: 'application/zip', rar: 'application/vnd.rar', '7z': 'application/x-7z-compressed',
+      gz: 'application/gzip', tar: 'application/x-tar', json: 'application/json', epub: 'application/epub+zip',
+      mp3: 'audio/mpeg', m4a: 'audio/mp4', ogg: 'audio/ogg', opus: 'audio/opus', wav: 'audio/wav', amr: 'audio/amr',
+      mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska', avi: 'video/x-msvideo'
+    };
+    return types[extension] || '';
+  }
+
+  getAttachmentCardLabels(node) {
+    const labels = [];
+    for (const attribute of ['data-filename', 'data-mime-type', 'title', 'aria-label', 'download']) {
+      const value = node.getAttribute?.(attribute);
+      if (value) labels.push(value);
+    }
+    for (const child of node.querySelectorAll?.('[data-filename], [title], [aria-label]') || []) {
+      for (const attribute of ['data-filename', 'title', 'aria-label']) {
+        const value = child.getAttribute(attribute);
+        if (value) labels.push(value);
+      }
+    }
+    // textContent is used instead of innerText: scanning runs on every visible
+    // bubble during history sync, and innerText would force a layout each time.
+    labels.push(node.textContent || '');
+    return labels;
+  }
+
+  getDocumentCardRoot(signal, element) {
+    let current = signal;
+    let fallback = null;
+    for (let depth = 0; current && current !== element && depth < 7; depth++, current = current.parentElement) {
+      if (current.matches('a, [role="button"], [tabindex], [data-testid*="document" i], [data-testid*="file" i], [data-testid*="audio" i]')) {
+        fallback = current;
+      }
+      const filename = this.extractAttachmentFilename(this.getAttachmentCardLabels(current));
+      if (!filename) continue;
+      const hasFileChrome = current.matches('a, [role="button"], [tabindex], [data-testid*="document" i], [data-testid*="file" i], [data-testid*="audio" i]') ||
+        current.querySelector('[data-icon*="document" i], [data-icon*="pdf" i], [data-icon*="file" i], [data-icon*="audio" i], [data-testid*="document" i], [data-testid*="audio" i], a[download]');
+      if (hasFileChrome) return current;
+    }
+    return fallback || signal.parentElement || signal;
+  }
+
   extractMediaFromElement(element, { excludeQuoted = false } = {}) {
     const media = [];
     const seenSources = new Set();
     const quotedContainer = excludeQuoted ? this.findQuotedMessageContainer(element) : null;
+    const attachmentCards = this.getDownloadableAttachmentCards(element);
+    const getAttachmentKey = node => this.getAttachmentKey(node);
 
     const addMediaSource = (src, node, kind, details = {}) => {
       if (quotedContainer?.contains(node)) return;
       if (!src || seenSources.has(src)) return;
 
       seenSources.add(src);
+      const attachmentKey = details.attachmentKey || getAttachmentKey(node);
       media.push({
         kind,
         src,
         ...details,
-        filename: node.getAttribute('data-filename') ||
+        attachmentKey,
+        stableAttachmentId: details.stableAttachmentId || (attachmentKey.startsWith('id:') ? attachmentKey.slice(3) : ''),
+        filename: details.filename || node.getAttribute('data-filename') ||
                   node.closest('[data-filename]')?.getAttribute('data-filename') ||
                   node.getAttribute('alt') ||
                   ''
@@ -1090,9 +1850,7 @@ class WhatsAppAI {
       addMediaSource(src, node, kind, details);
     };
 
-    // React may set image URLs after creating the node, so do not require a
-    // literal src attribute here. Exclude profile/avatar images that can live
-    // next to an incoming message bubble but are not attachments.
+    const insideAttachmentCard = node => attachmentCards.some(card => card.node.contains(node));
     element.querySelectorAll('img').forEach(image => {
       const context = [
         image.getAttribute('data-testid'),
@@ -1100,44 +1858,133 @@ class WhatsAppAI {
         image.className,
         image.closest('[data-testid]')?.getAttribute('data-testid')
       ].filter(Boolean).join(' ');
-      if (!/avatar|profile[-_ ]?picture|contact[-_ ]?photo/i.test(context)) {
+      if (!insideAttachmentCard(image) &&
+          !/avatar|profile[-_ ]?picture|contact[-_ ]?photo|(?:^|\s)emoji(?:\s|$)/i.test(context) &&
+          !image.closest('[data-testid*="document" i], [data-testid*="emoji" i], [data-emoji], [data-plain-text]')) {
         addMedia(image, 'image', {
-          isVideoPoster: Boolean(image.closest('[data-testid="video-content"]'))
+          isVideoPoster: Boolean(image.closest('[data-testid="video-content"], [data-testid="msg-video"]'))
         });
       }
     });
 
-    // Quoted WhatsApp media is rendered as CSS backgrounds rather than an
-    // <img>. The provider usually exposes both a compact data:image preview
-    // and a better blob URL; collect both and let the asset-quality filter
-    // retain the best usable copy.
     element.querySelectorAll('[style*="background-image"]').forEach(backgroundNode => {
+      if (insideAttachmentCard(backgroundNode)) return;
       const backgroundImage = backgroundNode.style.backgroundImage || getComputedStyle(backgroundNode).backgroundImage;
       for (const match of backgroundImage.matchAll(/url\(\s*(["']?)(.*?)\1\s*\)/g)) {
         const source = match[2]?.trim();
         if (/^(?:blob:|data:image\/|https?:\/\/)/i.test(source) && !/^data:image\/svg\+xml/i.test(source)) {
           addMediaSource(source, backgroundNode, 'image', {
-            isVideoPoster: Boolean(backgroundNode.closest('[data-testid="video-content"]'))
+            isVideoPoster: Boolean(backgroundNode.closest('[data-testid="video-content"], [data-testid="msg-video"]'))
           });
         }
       }
     });
 
-    // WhatsApp often adds the media source as a property after React creates
-    // the <video>, rather than as a literal src attribute. Query every video
-    // and source node so those downloaded videos are not skipped.
     element.querySelectorAll('video, video source').forEach(video => addMedia(video, 'video'));
-
-    // Some video thumbnails expose the original media through a direct link.
-    // Only accept clear video/blob URLs, avoiding contact and profile links.
-    element.querySelectorAll('a[href]').forEach(link => {
-      const href = link.href || link.getAttribute('href') || '';
-      if (/^(blob:|data:video\/)|\.(mp4|webm|ogg|mov)(?:[?#]|$)/i.test(href)) {
-        addMedia(link, 'video');
+    for (const container of this.getVideoContainers(element)) {
+      if (quotedContainer?.contains(container)) continue;
+      const attachmentKey = getAttachmentKey(container);
+      if (!media.some(item => item.kind === 'video' && item.attachmentKey === attachmentKey)) {
+        addMediaSource('attachment:video:' + attachmentKey, container, 'video', { attachmentKey, requiresDownload: true });
       }
+    }
+    element.querySelectorAll('audio, audio source').forEach(audio => addMedia(audio, 'audio'));
+
+    element.querySelectorAll('a[href], [role="link"][href]').forEach(link => {
+      if (insideAttachmentCard(link)) return;
+      const src = link.href || link.getAttribute('href') || '';
+      const wrapper = link.closest('[data-testid*="document" i], [data-testid*="file" i], [data-filename], [download]') || link;
+      const text = String(link.textContent || '').replace(/\s+/g, ' ').trim();
+      const filename = link.getAttribute('download') || link.getAttribute('data-filename') ||
+        wrapper.getAttribute('data-filename') || link.getAttribute('title') ||
+        this.extractAttachmentFilename([text, wrapper.textContent, link.getAttribute('aria-label')]);
+      const context = [wrapper.getAttribute('data-testid'), link.getAttribute('aria-label'), link.getAttribute('title'), text].filter(Boolean).join(' ');
+      const mimeType = link.getAttribute('type') || wrapper.getAttribute('data-mime-type') ||
+        this.getMimeTypeFromFilename(filename);
+      const downloadable = link.hasAttribute('download') || Boolean(link.download);
+      const kind = inferAttachmentKind({ mimeType, filename, src, context, downloadable });
+      if (kind && kind !== 'image') addMediaSource(src, link, kind, { filename, mimeType });
     });
 
+    for (const card of attachmentCards) {
+      if (quotedContainer?.contains(card.node)) continue;
+      const attachmentKey = card.attachmentKey || getAttachmentKey(card.node);
+      if (media.some(item => item.attachmentKey === attachmentKey)) continue;
+      addMediaSource('attachment:' + attachmentKey, card.node, card.kind, {
+        attachmentKey, filename: card.filename, mimeType: card.mimeType,
+        documentIndex: card.documentIndex, requiresDownload: true
+      });
+    }
+
     return media;
+  }
+
+  getDownloadableAttachmentCards(element) {
+    if (!(element instanceof Element)) return [];
+    const chromeSelector = '[data-testid*="document" i], [data-testid*="file" i], [role="button"], [tabindex], a[download]';
+    const iconSelector = '[data-icon*="document" i], [data-icon*="pdf" i], [data-icon*="file" i], [data-icon="audio-download"], [data-icon*="audio" i]';
+    const signalNodes = new Set();
+    for (const node of element.querySelectorAll(iconSelector)) signalNodes.add(node);
+    for (const node of element.querySelectorAll('[data-filename], [data-mime-type], a[download]')) signalNodes.add(node);
+    for (const node of element.querySelectorAll('[title], [aria-label]')) {
+      if (this.extractAttachmentFilename([node.getAttribute('title'), node.getAttribute('aria-label')])) signalNodes.add(node);
+    }
+    const roots = [];
+    for (const signal of signalNodes) {
+      if (signal === element) continue;
+      let root = this.getDocumentCardRoot(signal, element);
+      // Prefer the closest real card chrome while still containing the signal.
+      const chrome = root?.matches(chromeSelector) ? root : root?.querySelector?.(chromeSelector);
+      if (chrome && chrome !== element && chrome.contains(signal)) root = chrome.closest(chromeSelector) || chrome;
+      if (!root || root === element || !element.contains(root)) continue;
+      if (!roots.includes(root)) roots.push(root);
+    }
+    const cards = [];
+    for (let root of roots) {
+      // When both a wrapper and its inner card were detected, keep the inner
+      // card only if it describes the same filename.
+      const filename = this.extractAttachmentFilename(this.getAttachmentCardLabels(root));
+      if (!filename && !root.matches('[data-filename], [data-mime-type], a[download], [data-testid*="audio" i]') &&
+          !root.querySelector('[data-filename], [data-mime-type], a[download], [data-icon*="audio" i]')) continue;
+      // A title such as "Download clip.mp4" belongs to the video player, not
+      // to a document card. Only keep it when real document chrome is present.
+      if (/\.(?:mp4|mov|webm|mkv|avi|jpe?g|png|gif|webp|heic|heif|bmp|tiff?)$/i.test(filename) &&
+          !root.querySelector('[data-icon*="document" i], [data-testid*="document" i]')) continue;
+      // Include the page preview when it sits next to the filename card so its
+      // thumbnail is recognized as part of the document rather than an image.
+      const previewParent = root.parentElement;
+      if (previewParent && previewParent !== element &&
+          !previewParent.matches('[data-id], [data-message-id], [data-msg-id]') &&
+          !root.querySelector('img, [style*="background-image"]') &&
+          previewParent.querySelector('img, [style*="background-image"]')) {
+        const parentFilename = this.extractAttachmentFilename(this.getAttachmentCardLabels(previewParent));
+        if (!parentFilename || parentFilename.normalize('NFC') === filename.normalize('NFC')) root = previewParent;
+      }
+      const sameFilename = value => Boolean(filename) && value.normalize('NFC') === filename.normalize('NFC');
+      // Prefer the innermost card for one filename. A broad signal ancestor
+      // must not turn several document cards into one attachment.
+      const nestedIndex = cards.findIndex(card => card.node !== root && card.node.contains(root) && sameFilename(card.filename));
+      if (nestedIndex >= 0) cards.splice(nestedIndex, 1);
+      else if (cards.some(card => card.node !== root && root.contains(card.node) && sameFilename(card.filename))) continue;
+      if (cards.some(card => card.node === root)) continue;
+      const mimeType = root.getAttribute('data-mime-type') ||
+        root.querySelector('[data-mime-type]')?.getAttribute('data-mime-type') ||
+        this.getMimeTypeFromFilename(filename);
+      const audio = /audio/i.test(root.getAttribute('data-testid') || '') ||
+        /^audio\//i.test(mimeType) || Boolean(root.querySelector('[data-icon="audio-download"], [data-testid="audio-message"]'));
+      cards.push({
+        node: root,
+        kind: audio ? 'audio' : 'file',
+        filename,
+        mimeType,
+        attachmentKey: this.getAttachmentKey(root)
+      });
+    }
+    let documentIndex = 0;
+    for (const card of cards) {
+      card.documentIndex = card.kind === 'file' ? documentIndex++ : 0;
+    }
+    return cards;
   }
 
   getPersistentQuotedMedia(mediaItems = []) {
@@ -1153,23 +2000,56 @@ class WhatsAppAI {
     return [{ ...candidates.sort((a, b) => b.src.length - a.src.length)[0] }];
   }
 
-  createMessageId(message) {
-    if (message.messageId) return `id:${message.messageId}`;
+  getMessageMediaFingerprint(message) {
+    const identities = (message?.media || []).map((media, index) => {
+      const kind = media.kind || 'unknown';
+      const stableId = media.stableAttachmentId || (String(media.attachmentKey || '').startsWith('id:')
+        ? media.attachmentKey.slice(3)
+        : '');
+      const filename = String(media.filename || '').trim().toLowerCase();
+      const identity = stableId
+        ? 'id:' + stableId
+        : kind === 'image'
+          ? media.src || filename
+          : filename
+            ? 'name:' + filename + ':' + index
+            : media.src || '';
+      return identity ? kind + ':' + identity : '';
+    }).filter(Boolean).sort();
+    if (identities.length) return this.hashMediaIdentity(identities.join('|'));
+    if (message?.mediaFingerprint) return String(message.mediaFingerprint);
 
-    // Use the media source as part of the fallback too: media-only messages
-    // frequently share the same sender and minute.
+    const referenceIdentities = (message?.mediaRefs || []).map((reference, index) => {
+      const kind = reference.kind || 'unknown';
+      const stableId = reference.stableAttachmentId || (String(reference.attachmentKey || '').startsWith('id:')
+        ? reference.attachmentKey.slice(3)
+        : '');
+      const filename = String(reference.filename || '').trim().toLowerCase();
+      const identity = stableId ? 'id:' + stableId : filename ? 'name:' + filename + ':' + index : '';
+      return identity ? kind + ':' + identity : '';
+    }).filter(Boolean).sort();
+    return referenceIdentities.length ? this.hashMediaIdentity(referenceIdentities.join('|')) : '';
+  }
+
+  createMessageId(message) {
+    if (message.messageId) return 'id:' + message.messageId;
+    const domId = message.element instanceof Element ? this.getStableMessageId(message.element) : '';
+    if (domId) return 'id:' + domId;
+
     const textPreview = String(message.text || '').substring(0, 50).replace(/\s+/g, ' ');
-    const mediaPreview = (message.media || []).map(media => media.src).join('|').slice(0, 200);
-    return `${message.timestamp}|${message.sender}|${textPreview}|${mediaPreview}`;
+    const mediaFingerprint = this.getMessageMediaFingerprint(message);
+    return String(message.timestamp || '') + '|' + String(message.sender || '') + '|' + textPreview +
+      '|media:' + (mediaFingerprint || 'none');
   }
 
   getMessageContentKey(message) {
     const timestamp = String(message.timestamp || '').trim();
     const sender = String(message.sender || '').trim();
     const text = String(message.text || '').replace(/\s+/g, ' ').trim();
-    const media = (message.media || []).map(item => item.src).filter(Boolean).sort().join('|');
+    const media = this.getMessageMediaFingerprint(message);
     return { timestamp, sender, text, media };
   }
+
 
   areSameMessage(first, second) {
     if (first.messageId && second.messageId) return first.messageId === second.messageId;
@@ -1197,6 +2077,8 @@ class WhatsAppAI {
     target.preText = target.preText || source.preText || '';
     target.messageId = target.messageId || source.messageId || '';
     target.mediaHint = target.mediaHint || source.mediaHint || '';
+    target.albumManifest = source.albumManifest || target.albumManifest;
+    target.mediaFingerprint = target.mediaFingerprint || source.mediaFingerprint || this.getMessageMediaFingerprint(source);
     target.chatId = target.chatId || source.chatId || this.chatId || '';
     target.persistentMessageKey = target.persistentMessageKey || source.persistentMessageKey || '';
     target.quote = source.quote || target.quote || null;
@@ -1393,75 +2275,70 @@ class WhatsAppAI {
   }
 
   getLiveMediaItems(message) {
+    const addSlots = (items, role) => {
+      const nextIndexes = new Map();
+      const groupIndexes = new Map();
+      return items.map(media => {
+        const kind = media.kind || 'unknown';
+        const groupKind = kind === 'image' && media.isVideoPoster ? 'video-poster' : kind;
+        const sourceKey = media.stableAttachmentId || media.attachmentKey || media.src || 'index:' + nextIndexes.get(groupKind);
+        const groupKey = groupKind + '|' + sourceKey;
+        let renditionIndex = groupIndexes.get(groupKey);
+        if (!Number.isInteger(renditionIndex)) {
+          const fallbackIndex = nextIndexes.get(groupKind) || 0;
+          renditionIndex = Number.isInteger(media.index) ? media.index : fallbackIndex;
+          groupIndexes.set(groupKey, renditionIndex);
+          nextIndexes.set(groupKind, Math.max(fallbackIndex + 1, renditionIndex + 1));
+        }
+        const index = Number.isInteger(media.index) ? media.index : renditionIndex;
+        return {
+          ...media,
+          role,
+          index,
+          renditionGroupId: media.renditionGroupId || groupKind + ':index:' + renditionIndex
+        };
+      });
+    };
+
     return [
-      ...this.getMediaForMessage(message).map((media, index) => ({
-        ...media,
-        role: 'attachment',
-        index
-      })),
-      ...this.getQuotedMediaForMessage(message).map((media, index) => ({
-        ...media,
-        role: 'quoted',
-        index
-      }))
+      ...addSlots(this.getMediaForMessage(message), 'attachment'),
+      ...addSlots(this.getQuotedMediaForMessage(message), 'quoted')
     ];
   }
+
 
   async captureVisibleHistoryMedia(sync) {
     const visibleMessages = this.scanVisibleMessages().filter(message =>
       (!sync.range || this.isMessageInDateRange(message, sync.range)) &&
-      message.element instanceof Element &&
-      document.contains(message.element)
-    );
-
+      message.element instanceof Element && document.contains(message.element));
+    sync.mediaCaptureAttempts ||= new Map();
     for (const message of visibleMessages) {
       if (sync.cancelled || this.chatId !== sync.chatId) break;
-
-      // Full-history sync keeps its existing video behavior. Date-range sync
-      // additionally persists visible images so they survive virtual-list
-      // recycling, page refreshes, and later exports.
-      if (sync.range) {
-        const existingSlots = new Set((await this.getPersistentMediaForMessage(message)).map(record => record.slot));
-        for (const media of this.getLiveMediaItems(message).filter(item => item.kind === 'image')) {
-          if (sync.cancelled) break;
-          const slot = this.getPersistentMediaSlot(media, media.role, media.index);
-          if (existingSlots.has(slot)) continue;
-          sync.stage = 'capturingMedia';
-          this.updateHistorySyncUI();
-          try {
-            const blob = await this.fetchMediaBlob(media, 15000);
-            const persisted = await this.persistMediaAsset(message, media, blob, media);
-            if (persisted) {
-              existingSlots.add(slot);
-              sync.imageCaptured = (sync.imageCaptured || 0) + 1;
-            }
-          } catch (error) {
-            console.debug('Unable to cache a visible history image:', error);
-          }
-        }
-      }
-
-      if (message.mediaHint === 'video') {
-        const cacheKey = this.getVideoCacheKey(message);
-        const attempts = this.historyVideoCaptureAttempts.get(cacheKey) || 0;
-        if (this.videoBlobCache.has(cacheKey) || attempts >= 2) continue;
-
-        this.historyVideoCaptureAttempts.set(cacheKey, attempts + 1);
-        sync.stage = 'capturingMedia';
-        this.updateHistorySyncUI();
-        try {
-          const captured = await this.captureVideoForMessage(message, message.media || []);
-          if (captured) sync.videoCaptured = (sync.videoCaptured || 0) + 1;
-          else sync.videoUnavailable = (sync.videoUnavailable || 0) + 1;
-        } catch (error) {
-          sync.videoUnavailable = (sync.videoUnavailable || 0) + 1;
-          console.warn('Unable to capture a visible history video:', error);
-        }
-      }
+      const key = this.getPersistentMessageKey(message);
+      const attempts = sync.mediaCaptureAttempts.get(key) || 0;
+      if (attempts >= 2) continue;
+      const live = this.getLiveMediaItems(message);
+      const album = this.findAlbumMoreTile(message.element);
+      if (!live.length && !album) continue;
+      sync.mediaCaptureAttempts.set(key, attempts + 1);
+      sync.stage = 'capturingMedia';
+      this.updateHistorySyncUI();
+      try {
+        // Capture while each bubble is still rendered. Waiting until scrolling
+        // finishes loses the hidden album members and no-href document controls.
+        const result = await this.collectMediaAssets([message], {
+          includeVideos: sync.exportFormat !== 'word', includeOther: sync.exportFormat !== 'word'
+        });
+        sync.imageCaptured = (sync.imageCaptured || 0) + result.assets.filter(asset => asset.kind === 'image').length;
+        sync.videoCaptured = (sync.videoCaptured || 0) + result.assets.filter(asset => asset.kind === 'video').length;
+        sync.videoUnavailable = (sync.videoUnavailable || 0) + result.unavailableVideos;
+        if (!result.incompleteAlbums && !result.unavailableAttachments && !result.unavailableVideos) sync.mediaCaptureAttempts.set(key, 2);
+      } catch (error) { console.warn('Unable to cache visible message attachments:', error); }
+      finally { delete message.exportMedia; delete message.exportFailures; }
     }
   }
 
-  async loadAllMessages({ restorePosition = true, range = null } = {}) {
+  async loadAllMessages({ restorePosition = true, range = null, exportFormat = 'html' } = {}) {
     if (this.historySync?.active) return this.historySync.promise;
 
     const chatContainer = this.getHistoryScrollContainer();
@@ -1478,6 +2355,7 @@ class WhatsAppAI {
       count: this.messageCache.size,
       oldestTimestamp: '',
       range,
+      exportFormat,
       imageCaptured: 0,
       videoCaptured: 0,
       videoUnavailable: 0,
@@ -2079,8 +2957,11 @@ class WhatsAppAI {
 
   async exportConversation() {
     let exportStarted = false;
+    let selection = null;
+    let mediaExportSummary = null;
+    let exportMessages = [];
     try {
-      const selection = await this.showExportFormatDialog();
+      selection = await this.showExportFormatDialog();
       if (!selection) return;
       exportStarted = true;
 
@@ -2094,7 +2975,7 @@ class WhatsAppAI {
           selection.range.startDate,
           selection.range.endDate
         ]), 'info');
-        const syncResult = await this.loadAllMessages({ range: selection.range });
+        const syncResult = await this.loadAllMessages({ range: selection.range, exportFormat: selection.format });
         if (syncResult.status !== 'complete') {
           if (syncResult.reason === 'user') {
             this.showNotification(t('notifyRangeExportStopped'), 'info');
@@ -2108,6 +2989,7 @@ class WhatsAppAI {
       // already completed its bounded, user-requested traversal above.
       const cachedMessages = await this.extractMessages(true); // Pass true for full export
       const messages = this.filterMessagesByDateRange(cachedMessages, selection.range);
+      exportMessages = messages;
       if (messages.length === 0) {
         throw new Error(t('errorNoMessagesInRange'));
       }
@@ -2122,19 +3004,29 @@ class WhatsAppAI {
       }
 
       if (selection.format === 'html') {
-        await this.exportHtmlArchive(messages, selection.range);
+        mediaExportSummary = await this.exportHtmlArchive(messages, selection.range);
       } else {
         await this.exportWordDocument(messages, selection.range);
       }
 
       this.clearExportProgress();
       this.showNotification(t('notifyExportSuccess', [String(messages.length)]), 'success');
+      if (mediaExportSummary?.unavailableVideos) {
+        this.showNotification(t('htmlVideoUnavailableSummary', [String(mediaExportSummary.unavailableVideos)]), 'info');
+      }
+      if (mediaExportSummary?.unavailableAttachments) {
+        this.showNotification(t('htmlAttachmentUnavailableSummary', [String(mediaExportSummary.unavailableAttachments)]), 'warning');
+      }
+      if (mediaExportSummary?.incompleteAlbums) {
+        this.showNotification(t('notifyAlbumIncomplete', [String(mediaExportSummary.incompleteAlbums)]), 'warning');
+      }
     } catch (error) {
       console.error('Export error:', error);
       this.clearExportProgress();
       const detail = error instanceof Error && error.message ? `: ${error.message}` : '';
       this.showNotification(`${t('errorExport')}${detail}`, 'error');
     } finally {
+      exportMessages.forEach(message => { delete message.exportMedia; delete message.exportFailures; });
       // Whether the export succeeded or failed, the decrypted media persisted
       // for it must not stay on disk. A cancelled dialog skips this on purpose:
       // nothing was exported, so the warm media cache stays useful.
@@ -2288,7 +3180,7 @@ class WhatsAppAI {
       : [];
     const seenSources = new Set();
 
-    return [...cachedMedia, ...visibleMedia].filter(media => {
+    return [...visibleMedia, ...cachedMedia].filter(media => {
       if (!media?.src || seenSources.has(media.src)) return false;
       seenSources.add(media.src);
       return true;
@@ -2307,53 +3199,56 @@ class WhatsAppAI {
       message.quote.sender = visibleQuote.sender || message.quote.sender;
       message.quote.text = visibleQuote.text || message.quote.text;
       message.quote.mediaHint = visibleQuote.mediaHint || message.quote.mediaHint;
-      message.quote.media = [...cachedMedia, ...visibleMedia];
+      message.quote.media = [...visibleMedia, ...cachedMedia];
     }
 
-    return [...cachedMedia, ...visibleMedia].filter(media => {
+    return [...visibleMedia, ...cachedMedia].filter(media => {
       if (!media?.src || seenSources.has(media.src)) return false;
       seenSources.add(media.src);
       return true;
     });
   }
 
-  getMediaExtension(mimeType, kind) {
+  getMediaExtension(mimeType, kind, filename = '') {
+    const namedExtension = String(filename).match(/\.([a-z0-9]{1,10})$/i)?.[1]?.toLowerCase();
     const extensions = {
-      'image/jpeg': 'jpg',
-      'image/png': 'png',
-      'image/gif': 'gif',
-      'image/webp': 'webp',
-      'video/mp4': 'mp4',
-      'video/webm': 'webm',
-      'video/ogg': 'ogv'
+      'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp',
+      'image/avif': 'avif', 'image/heic': 'heic', 'image/heif': 'heif', 'image/tiff': 'tif',
+      'image/bmp': 'bmp', 'image/x-ms-bmp': 'bmp',
+      'video/mp4': 'mp4', 'video/webm': 'webm', 'video/ogg': 'ogv', 'video/quicktime': 'mov',
+      'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/ogg': 'ogg', 'audio/opus': 'opus',
+      'audio/wav': 'wav', 'application/pdf': 'pdf'
     };
-    return extensions[mimeType] || (kind === 'video' ? 'mp4' : 'jpg');
+    const normalized = String(mimeType || '').split(';', 1)[0].trim().toLowerCase();
+    return extensions[normalized] || namedExtension || (kind === 'video' ? 'bin' : kind === 'image' ? 'jpg' : 'bin');
   }
 
+
   isVisibleElement(element) {
-    if (!(element instanceof Element)) return false;
+    if (!(element instanceof Element) || element.closest('[aria-hidden="true"], [hidden], [inert]')) return false;
     const rect = element.getBoundingClientRect();
     const style = getComputedStyle(element);
     return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
   }
 
-  getVideoCacheKey(message) {
-    return `${message?.chatId || this.chatId || 'no-chat'}|${this.createMessageId(message)}`;
+  getVideoCacheKey(message, index = 0, media = null) {
+    return (message?.chatId || this.chatId || 'no-chat') + '|' + this.createMessageId(message) + '|video:' + this.getPersistentMediaIdentity(media, index);
   }
 
-  async retainCapturedVideo(message, captured) {
+  async retainCapturedVideo(message, captured, index = 0, media = {}) {
     if (!captured?.blob || captured.blob.size < 128) return null;
     const record = {
       blob: captured.blob,
       src: captured.src || '',
       mimeType: captured.mimeType || captured.blob.type || 'video/mp4'
     };
-    this.videoBlobCache.set(this.getVideoCacheKey(message), record);
+    this.videoBlobCache.set(this.getVideoCacheKey(message, index, media), record);
     await this.persistMediaAsset(message, {
+      ...media,
       kind: 'video',
-      src: record.src,
+      src: record.src || media.src || '',
       mimeType: record.mimeType
-    }, record.blob, { role: 'attachment', index: 0 });
+    }, record.blob, { role: 'attachment', index });
     return record;
   }
 
@@ -2386,11 +3281,217 @@ class WhatsAppAI {
     });
   }
 
+  async requestCapturedAttachmentBlob(contextKey, media, timeoutMs = 15000) {
+    const requestId = 'attachment-' + Date.now() + '-' + (++this.videoCaptureSequence);
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        this.pendingVideoCaptureRequests.delete(requestId);
+        window.postMessage({ source: MEDIA_CONTENT_SOURCE, type: 'cancel-attachment-request', requestId }, location.origin);
+        resolve(null);
+      }, timeoutMs);
+      this.pendingVideoCaptureRequests.set(requestId, { resolve, timer, kind: media.kind, contextKey });
+      window.postMessage({ source: MEDIA_CONTENT_SOURCE, type: 'request-attachment-blob', requestId,
+        contextKey, kind: media.kind, timeoutMs }, location.origin);
+    });
+  }
+
+  async beginAttachmentCapture(contextKey, media) {
+    this.pendingCaptureContexts ||= new Map();
+    return new Promise(resolve => {
+      const timer = setTimeout(() => { this.pendingCaptureContexts.delete(contextKey); resolve(false); }, 1000);
+      this.pendingCaptureContexts.set(contextKey, () => { clearTimeout(timer); resolve(true); });
+      window.postMessage({ source: MEDIA_CONTENT_SOURCE, type: 'begin-attachment-capture', contextKey,
+        kind: media.kind, filename: media.filename || '', mimeType: media.mimeType || '' }, location.origin);
+    });
+  }
+
+  getAttachmentPreviewRoots(media) {
+    const normalize = value => String(value || '').normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
+    const filename = normalize(media.filename);
+    const pdf = /\.pdf$/i.test(media.filename || '') || /^application\/pdf\b/i.test(media.mimeType || '');
+    const selector = '[data-testid*="document-preview" i], [data-testid*="document-viewer" i], [data-testid*="file-viewer" i], [data-testid*="pdf-viewer" i], [data-testid*="pdf-preview" i], [data-testid*="media-viewer" i], [role="dialog"], [aria-modal="true"], [data-animate-modal-body], [data-animate-modal-popup], iframe[src], embed[src], object[data]';
+    const roots = Array.from(document.querySelectorAll(selector)).filter(root => {
+      if (!this.isGalleryNodeVisible(root)) return false;
+      const label = normalize([root.getAttribute('aria-label'), root.getAttribute('title'), root.textContent].filter(Boolean).join(' '));
+      const embedded = root.matches('iframe, embed, object') ? root : root.querySelector('iframe, embed, object');
+      const embeddedUrl = embedded?.getAttribute('src') || embedded?.getAttribute('data') || embedded?.getAttribute('original-url') || '';
+      return (filename && label.includes(filename)) || (pdf && embedded && (/^blob:/i.test(embeddedUrl) || /^application\/pdf/i.test(embedded.getAttribute('type') || '')));
+    });
+    return roots.filter(root => !roots.some(other => other !== root && other.contains(root)));
+  }
+
+  getAttachmentPreviewUrl(root) {
+    const nodes = [root, ...root.querySelectorAll('iframe, embed, object, a[href], [original-url], [data-src], [data-url]')];
+    for (const node of nodes) {
+      for (const attribute of ['original-url', 'src', 'data', 'data-src', 'data-url', 'data-href', 'href']) {
+        const url = node.getAttribute(attribute) || '';
+        if (/^blob:/i.test(url) || /^data:application\/pdf(?:[;,]|$)/i.test(url)) return url;
+      }
+    }
+    return '';
+  }
+
+  closeOwnedPreview(root) {
+    if (!root || !document.contains(root)) return;
+    const close = this.findMessageActionButton(root, [
+      '[data-icon="x-viewer"]', '[data-icon*="close" i]', '[aria-label*="close" i]', '[aria-label*="关闭"]',
+      '[aria-label*="fermer" i]', '[title*="close" i]'
+    ]);
+    if (close) close.click();
+    else root.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  }
+
+  cancelAttachmentRequest(contextKey) {
+    for (const [requestId, pending] of this.pendingVideoCaptureRequests || []) {
+      if (pending.contextKey !== contextKey || !pending.kind) continue;
+      this.pendingVideoCaptureRequests.delete(requestId);
+      clearTimeout(pending.timer);
+      window.postMessage({ source: MEDIA_CONTENT_SOURCE, type: 'cancel-attachment-request', requestId }, location.origin);
+      pending.resolve(null);
+    }
+  }
+
+  async captureAttachmentForMessage(message, media) {
+    try {
+      const blob = await this.fetchMediaBlob(media, 15000);
+      return { blob, src: media.src, filename: media.filename || '', mimeType: blob.type || media.mimeType || '' };
+    } catch (error) {
+      if (media.role === 'quoted') throw error;
+    }
+    const root = message.element;
+    if (!(root instanceof Element) || !document.contains(root)) throw new Error('Attachment bubble is no longer rendered');
+    const cards = this.getDownloadableAttachmentCards(root).filter(card => card.kind === media.kind);
+    const normalize = value => String(value || '').normalize('NFC');
+    const matching = cards.filter(card => media.filename && normalize(card.filename) === normalize(media.filename));
+    let card = matching.find(item => item.attachmentKey && item.attachmentKey === media.attachmentKey) ||
+      (matching.length === 1 ? matching[0] : null) ||
+      matching[Number.isInteger(media.documentIndex) ? media.documentIndex : -1] ||
+      cards[media.index || 0] || null;
+    const contextKey = this.getPersistentMessageKey(message) + '|attachment:' + media.kind + ':' + (media.index || 0) + ':' + (++this.videoCaptureSequence);
+    const previousPreviews = new Set(this.getAttachmentPreviewRoots(media));
+    if (!await this.beginAttachmentCapture(contextKey, media)) throw new Error('Attachment capture bridge did not accept the request');
+    let ownedPreview = null, captured = null, settled = false;
+    const diagnostics = { stage: card ? 'card-click' : 'message-menu', previewFound: false, previewUrlFound: false, previewDownloadClicked: false, menuAttempted: false };
+    media.captureDiagnostics = diagnostics;
+    try {
+      this.showExportProgress(t('exportAttachmentCaptureProgress', [media.filename || t('exportAttachment')]));
+      const pending = this.requestCapturedAttachmentBlob(contextKey, media, 20000).then(value => { captured = value; settled = true; return value; });
+      if (card) {
+        const direct = this.findMessageActionButton(card.node, [
+          '[data-testid*="download" i]', '[data-icon*="download" i]', '[aria-label*="download" i]',
+          '[aria-label*="下载"]', '[aria-label*="télécharger" i]', '[title*="download" i]', '[title*="télécharger" i]'
+        ]);
+        (direct || card.node).click();
+      }
+      const boundUrls = new Set();
+      for (let attempt = 0; attempt < 160 && !settled; attempt++) {
+        ownedPreview ||= this.getAttachmentPreviewRoots(media).find(preview => !previousPreviews.has(preview)) || null;
+        if (ownedPreview) {
+          diagnostics.previewFound = true;
+          diagnostics.stage = 'preview';
+          const url = this.getAttachmentPreviewUrl(ownedPreview);
+          if (url && !boundUrls.has(url)) {
+            diagnostics.previewUrlFound = true;
+            boundUrls.add(url);
+            window.postMessage({ source: MEDIA_CONTENT_SOURCE, type: 'bind-attachment-preview', contextKey,
+              kind: media.kind, url, filename: media.filename || '' }, location.origin);
+          }
+          if (!diagnostics.previewDownloadClicked) {
+            const download = this.findMessageActionButton(ownedPreview, [
+              '[data-testid*="download" i]', '[data-icon*="download" i]', '[aria-label*="download" i]',
+              '[aria-label*="下载"]', '[aria-label*="télécharger" i]', '[title*="download" i]',
+              '[title*="télécharger" i]'
+            ]);
+            if (download) { diagnostics.previewDownloadClicked = true; download.click(); }
+          }
+        }
+        // The bubble may no longer expose a document card after WhatsApp has
+        // recycled it, but the message menu still downloads the original file.
+        if (!ownedPreview && !diagnostics.menuAttempted && attempt >= 16) {
+          diagnostics.menuAttempted = true;
+          diagnostics.stage = 'message-menu';
+          await this.triggerAttachmentDownloadFromMenu(message);
+        }
+        // Opening the preview/download populates WhatsApp's decrypted cache.
+        // Poll it so a large PDF does not sit through the full bridge timeout.
+        if (!captured?.blob && media.localFilehash && attempt > 0 && attempt % 16 === 0) {
+          const cached = await this.readWhatsAppCachedMedia(media.localFilehash, media.mimeType);
+          if (cached) {
+            captured = { blob: cached, src: media.src, mimeType: media.mimeType, filename: media.filename || '' };
+            settled = true;
+            break;
+          }
+        }
+        await this.sleep(125);
+      }
+      captured ||= await pending;
+      if (!captured?.blob && media.localFilehash) {
+        const cached = await this.readWhatsAppCachedMedia(media.localFilehash, media.mimeType);
+        if (cached) captured = { blob: cached, src: media.src, mimeType: media.mimeType, filename: media.filename || '' };
+      }
+      if (!captured?.blob) {
+        throw new Error(diagnostics.previewFound
+          ? 'PDF preview opened but its original file was unavailable'
+          : card ? 'Attachment download produced no captured file' : 'Attachment download control is unavailable');
+      }
+      await this.validateAttachmentBlob({ ...media, blob: captured.blob });
+      diagnostics.stage = 'captured';
+      return { ...captured, filename: media.filename || captured.filename || '' };
+    } finally {
+      this.cancelAttachmentRequest(contextKey);
+      window.postMessage({ source: MEDIA_CONTENT_SOURCE, type: 'end-attachment-capture', contextKey }, location.origin);
+      if (ownedPreview) this.closeOwnedPreview(ownedPreview);
+    }
+  }
+
+  async triggerAttachmentDownloadFromMenu(messageElement) {
+    if (!(messageElement instanceof Element) || !document.contains(messageElement)) return false;
+    await this.revealMessageActions(messageElement);
+    let menuButton = this.findMessageActionButton(messageElement, [
+      '[data-testid="down-context"]', '[data-icon="down-context"]', '[data-testid="msg-menu"]',
+      '[data-icon="chevron-down"]', '[aria-label*="menu" i]', '[aria-label*="选项"]'
+    ]);
+    if (!menuButton) {
+      try {
+        messageElement.dispatchEvent(new MouseEvent('contextmenu', {
+          bubbles: true, cancelable: true, composed: true, view: window, button: 2
+        }));
+      } catch (_) { /* ignore */ }
+    } else {
+      menuButton.click();
+    }
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await this.sleep(100);
+      const downloadItem = this.findDownloadMenuItem(messageElement);
+      if (downloadItem) {
+        downloadItem.click();
+        return true;
+      }
+    }
+    try {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    } catch (_) { /* ignore */ }
+    return false;
+  }
+
+  async validateAttachmentBlob(media) {
+    const blob = media.blob;
+    if (!(blob instanceof Blob) || !blob.size) throw new Error('Attachment response was empty');
+    if (media.kind === 'file') {
+      if (/^text\/html\b/i.test(blob.type || '')) throw new Error('Attachment response was a web page');
+      if (/\.pdf$/i.test(media.filename || '') || /^application\/pdf\b/i.test(media.mimeType || blob.type || '')) {
+        if (!(await blob.slice(0, 1024).text()).includes('%PDF-')) throw new Error('PDF response did not contain PDF bytes');
+      }
+    } else if (blob.size < 128) throw new Error('Attachment response was an empty placeholder');
+    return blob;
+  }
+
   findMessageActionButton(messageElement, selectors) {
     for (const selector of selectors) {
-      const match = messageElement.querySelector(selector);
-      const button = match?.closest('button, [role="button"]') || match;
-      if (button && this.isVisibleElement(button)) return button;
+      for (const match of messageElement.querySelectorAll(selector)) {
+        const button = match.closest('button, [role="button"]') || match;
+        if (button && this.isVisibleElement(button)) return button;
+      }
     }
     return null;
   }
@@ -2412,9 +3513,9 @@ class WhatsAppAI {
   }
 
   findDownloadMenuItem(messageElement) {
-    const downloadPattern = /download|下载|descargar|baixar|télécharger|herunterladen|scarica/i;
+    const downloadPattern = /download|save as|enregistrer|télécharger|descargar|guardar|baixar|salvar|herunterladen|speichern|scarica|salva|下载|另存为|保存|儲存/i;
     const candidates = Array.from(document.querySelectorAll(
-      '[role="menuitem"], [role="button"], button, [data-testid*="download" i], [data-icon*="download" i]'
+      '[role="menuitem"], [role="button"], button, [data-testid*="download" i], [data-icon*="download" i], [title*="download" i], [title*="télécharger" i], [aria-label*="download" i]'
     ));
 
     return candidates.find(candidate => {
@@ -2432,9 +3533,10 @@ class WhatsAppAI {
     }) || null;
   }
 
-  async triggerVideoDownload(messageElement) {
+  async triggerVideoDownload(messageElement, viewerToolbar = null) {
     if (!(messageElement instanceof Element) || !document.contains(messageElement)) return false;
-    const videoContainer = messageElement.querySelector('[data-testid="video-content"]');
+    const videoSelector = '[data-testid="video-content"], [data-testid="msg-video"], [data-testid="media-play"], video';
+    const videoContainer = messageElement.matches(videoSelector) ? messageElement : messageElement.querySelector(videoSelector);
     if (!videoContainer) return false;
 
     // Some undownloaded videos expose a direct download icon inside the bubble.
@@ -2449,6 +3551,13 @@ class WhatsAppAI {
       return true;
     }
 
+    if (viewerToolbar) {
+      const toolbarDownload = this.findMessageActionButton(viewerToolbar, [
+        '[data-testid*="download" i]', '[data-icon="download"]', '[data-icon="ic-download"]',
+        '[aria-label*="download" i]', '[aria-label*="下载"]'
+      ]);
+      if (toolbarDownload) { toolbarDownload.click(); return true; }
+    }
     await this.revealMessageActions(messageElement);
     const menuButton = this.findMessageActionButton(messageElement, [
       '[data-testid="down-context"]',
@@ -2471,10 +3580,11 @@ class WhatsAppAI {
 
   async materializeVideoStream(messageElement, contextKey, knownUrls = []) {
     if (!(messageElement instanceof Element) || !document.contains(messageElement)) return null;
-    const playControl = messageElement.querySelector('[data-testid="media-play"]');
+    const playSelector = '[data-testid="media-play"], [data-testid="video-content"] video, [data-testid="msg-video"] video, video';
+    const playControl = messageElement.matches(playSelector) ? messageElement : messageElement.querySelector(playSelector);
     if (!playControl) return null;
 
-    const previousSources = new Set(Array.from(document.querySelectorAll('video'))
+    const previousSources = new Set(Array.from(messageElement.querySelectorAll('video'))
       .map(video => video.currentSrc || video.src)
       .filter(Boolean));
 
@@ -2491,7 +3601,7 @@ class WhatsAppAI {
       const startedAt = Date.now();
       while (Date.now() - startedAt < 10000) {
         await this.sleep(100);
-        const candidates = Array.from(document.querySelectorAll('video'));
+        const candidates = Array.from(messageElement.querySelectorAll('video'));
         const video = candidates.find(candidate => {
           const source = candidate.currentSrc || candidate.src;
           return source && !previousSources.has(source);
@@ -2531,171 +3641,559 @@ class WhatsAppAI {
     }
   }
 
-  async captureVideoForMessage(message, knownMedia = []) {
-    const cachedVideo = this.videoBlobCache.get(this.getVideoCacheKey(message));
+  async captureVideoForMessage(message, knownMedia = [], videoIndex = 0, captureRoot = message?.element) {
+    const candidates = knownMedia.filter(media => media.kind === 'video' &&
+      (media.index === undefined || media.index === videoIndex));
+    const primary = candidates[0] || {};
+    // A supplied gallery Blob belongs to this exact item, even if a former
+    // preview used the same message-local video index.
+    if (primary.blob instanceof Blob) return this.retainCapturedVideo(message, primary, videoIndex, primary);
+    const cacheKey = this.getVideoCacheKey(message, videoIndex, primary);
+    const cachedVideo = this.videoBlobCache.get(cacheKey);
     if (cachedVideo) return cachedVideo;
 
-    const persistentVideo = (await this.getPersistentMediaForMessage(message))
-      .find(record => record.kind === 'video' && record.role === 'attachment');
+    const persistentVideos = (await this.getPersistentMediaForMessage(message))
+      .filter(record => record.kind === 'video' && record.role === 'attachment');
+    const wantedIdentity = this.getPersistentMediaIdentity(primary, videoIndex);
+    const persistentVideo = persistentVideos.find(record =>
+      this.getPersistentMediaIdentity({ ...record, src: record.source || '' }, record.index) === wantedIdentity
+    ) || (!primary.stableAttachmentId && !primary.src
+      ? persistentVideos.find(record => record.index === videoIndex) : null);
     if (persistentVideo?.blob) {
       const restored = {
         blob: persistentVideo.blob,
         src: persistentVideo.source || '',
         mimeType: persistentVideo.mimeType || persistentVideo.blob.type || 'video/mp4'
       };
-      this.videoBlobCache.set(this.getVideoCacheKey(message), restored);
+      this.videoBlobCache.set(cacheKey, restored);
       return restored;
     }
 
-    const contextKey = this.getVideoCacheKey(message);
-    const knownUrls = knownMedia.filter(media => media.kind === 'video' && media.src).map(media => media.src);
-    for (const media of knownMedia.filter(item => item.kind === 'video' && item.src)) {
+    const contextKey = cacheKey;
+    const knownUrls = candidates.map(media => media.src).filter(Boolean);
+    for (const media of candidates) {
+      if (media.blob instanceof Blob) return this.retainCapturedVideo(message, media, videoIndex, media);
+      if (!media.src || String(media.src).startsWith('persistent:')) continue;
       try {
         const blob = await this.fetchMediaBlob(media, 8000);
-        if (blob) return this.retainCapturedVideo(message, { blob, src: media.src, mimeType: blob.type });
+        if (blob) return this.retainCapturedVideo(message, { blob, src: media.src, mimeType: blob.type }, videoIndex, media);
       } catch (error) {
-        console.debug('Visible WhatsApp video source was not directly fetchable:', error);
+        console.debug('Visible WhatsApp video source was not directly fetchable; trying capture fallback:', error);
       }
     }
 
-    // Reuse a video retained earlier in this page session before interacting
-    // with WhatsApp's message menu.
     const retained = await this.requestCapturedVideoBlob(contextKey, knownUrls, 400);
-    if (retained) return this.retainCapturedVideo(message, retained);
+    if (retained) return this.retainCapturedVideo(message, retained, videoIndex, primary);
 
-    const messageElement = message.element;
-    if (!(messageElement instanceof Element) || !document.contains(messageElement) ||
-        !messageElement.querySelector('[data-testid="video-content"]')) {
-      return null;
-    }
+    const requestedRoot = captureRoot instanceof Element && document.contains(captureRoot) ? captureRoot : message.element;
+    const galleryActive = requestedRoot !== message.element ? this.getActiveGalleryMedia(requestedRoot) : null;
+    const messageElement = galleryActive?.kind === 'video'
+      ? galleryActive.node.closest('[data-testid="video-content"], [data-testid="msg-video"]') || galleryActive.node
+      : requestedRoot;
+    const viewerToolbar = galleryActive ? requestedRoot : null;
+    const videoSelector = '[data-testid="video-content"], [data-testid="msg-video"], [data-testid="media-play"], video';
+    const hasVideo = messageElement instanceof Element && document.contains(messageElement) &&
+      (messageElement.matches(videoSelector) || messageElement.querySelector(videoSelector));
+    if (!hasVideo) return null;
 
-    window.postMessage({
-      source: MEDIA_CONTENT_SOURCE,
-      type: 'begin-video-capture',
-      contextKey
-    }, location.origin);
-
+    window.postMessage({ source: MEDIA_CONTENT_SOURCE, type: 'begin-video-capture', contextKey }, location.origin);
     try {
-      const triggered = await this.triggerVideoDownload(messageElement);
-      let captured = triggered
-        ? await this.requestCapturedVideoBlob(contextKey, knownUrls, 8000)
-        : null;
+      const triggered = await this.triggerVideoDownload(messageElement, viewerToolbar);
+      let captured = triggered ? await this.requestCapturedVideoBlob(contextKey, knownUrls, 8000) : null;
       if (!captured) captured = await this.materializeVideoStream(messageElement, contextKey, knownUrls);
-      // A slow object-URL creation can land just after the materialization
-      // watcher finishes. Make one short final bridge lookup before declaring
-      // the historical video unavailable.
       if (!captured) captured = await this.requestCapturedVideoBlob(contextKey, knownUrls, 1500);
-      return this.retainCapturedVideo(message, captured);
+      return this.retainCapturedVideo(message, captured, videoIndex, primary);
     } finally {
-      window.postMessage({
-        source: MEDIA_CONTENT_SOURCE,
-        type: 'end-video-capture',
-        contextKey
-      }, location.origin);
+      window.postMessage({ source: MEDIA_CONTENT_SOURCE, type: 'end-video-capture', contextKey }, location.origin);
     }
   }
 
-  async getExportMediaItems(message) {
-    const persistent = (await this.getPersistentMediaForMessage(message)).map(record => ({
-      kind: record.kind,
-      src: record.source || `persistent:${record.key}`,
-      blob: record.blob,
-      mimeType: record.mimeType,
-      role: record.role || 'attachment',
-      index: Number.isInteger(record.index) ? record.index : 0,
-      isVideoPoster: Boolean(record.isVideoPoster),
-      persistentKey: record.key
-    }));
-    const persistentSlots = new Set(persistent.map(media =>
-      this.getPersistentMediaSlot(media, media.role, media.index)
+
+  getVideoContainers(root) {
+    if (!(root instanceof Element)) return [];
+    const selector = '[data-testid="video-content"], [data-testid="msg-video"], [data-testid="media-play"], video';
+    const nodes = root.matches(selector) ? [root] : Array.from(root.querySelectorAll(selector));
+    return nodes.filter(node => !node.closest('[data-testid*="quoted" i]') && !nodes.some(other => other !== node && other.contains(node)));
+  }
+
+  mergeAlbumMediaItems(base, gallery = [], manifest = null) {
+    const summary = gallery.albumSummary;
+    const authoritativeGallery = summary && summary.observed === summary.expected;
+    const storedAlbum = base.filter(item => item.isAlbumItem);
+    const authoritativeCache = !gallery.length && manifest?.complete && !manifest.skipped && storedAlbum.length >= manifest.expected;
+    const remaining = base.filter(item => {
+      if (item.role !== 'attachment' || !['image', 'video'].includes(item.kind)) return true;
+      if (authoritativeGallery) return false;
+      return !authoritativeCache || item.isAlbumItem;
+    });
+    const seen = new Set();
+    return [...gallery, ...remaining].filter(item => {
+      const identity = this.getMediaScopedIdentity(item, item.index);
+      if (seen.has(identity)) return false;
+      seen.add(identity);
+      return true;
+    });
+  }
+
+  async getExportMediaItems(message, localMedia = undefined) {
+    const persistentByIdentity = new Map();
+    for (const record of await this.getPersistentMediaForMessage(message)) {
+      const media = {
+        kind: record.kind,
+        src: record.source || `persistent:${record.key}`,
+        blob: record.blob,
+        mimeType: record.mimeType,
+        filename: record.filename || '',
+        role: record.role || 'attachment',
+        index: Number.isInteger(record.index) ? record.index : 0,
+        attachmentKey: record.attachmentKey || '',
+        stableAttachmentId: record.stableAttachmentId || '',
+        renditionGroupId: record.renditionGroupId || '',
+        isAlbumItem: Boolean(record.isAlbumItem),
+        albumPosition: record.albumPosition,
+        isVideoPoster: Boolean(record.isVideoPoster),
+        persistentKey: record.key,
+        updatedAt: record.updatedAt || 0
+      };
+      const identity = this.getMediaScopedIdentity(media, media.index);
+      const previous = persistentByIdentity.get(identity);
+      if (!previous || media.updatedAt >= previous.updatedAt) persistentByIdentity.set(identity, media);
+    }
+    const persistent = Array.from(persistentByIdentity.values());
+    const local = localMedia === undefined
+      ? await this.getWhatsAppLocalMedia(message).catch(() => null)
+      : localMedia;
+    if (local?.authoritative) {
+      // Local metadata knows the real attachment kind; a PDF card's page
+      // preview must not leave mediaHint stuck on "image".
+      if (local.mediaHint) message.mediaHint = local.mediaHint;
+      const liveMedia = this.getLiveMediaItems(message);
+      if (local.kind === 'file' && local.items[0] && !local.items[0].filename) {
+        const liveFile = liveMedia.find(media => media.role === 'attachment' && media.kind === 'file' && media.filename);
+        if (liveFile) {
+          local.items[0].filename = liveFile.filename;
+          local.items[0].mimeType = local.items[0].mimeType || liveFile.mimeType;
+        }
+      }
+      // Quoted previews belong to a different message and are not described
+      // by this message's WhatsApp metadata, so they remain authoritative from
+      // the DOM/persistent cache.
+      const quoted = [
+        ...persistent.filter(media => media.role === 'quoted'),
+        ...liveMedia.filter(media => media.role === 'quoted')
+      ];
+      const seen = new Set();
+      return [...local.items, ...quoted].filter(media => {
+        const identity = this.getMediaScopedIdentity(media, media.index);
+        if (seen.has(identity)) return false;
+        seen.add(identity);
+        return true;
+      });
+    }
+    const persistentIdentities = new Set(persistent.map(media =>
+      this.getMediaScopedIdentity(media, media.index)
     ));
     const live = this.getLiveMediaItems(message).filter(media =>
-      !persistentSlots.has(this.getPersistentMediaSlot(media, media.role, media.index))
+      !persistentIdentities.has(this.getMediaScopedIdentity(media, media.index))
     );
-    return [...persistent, ...live];
+    return this.mergeAlbumMediaItems([...persistent, ...live], [], message.albumManifest);
   }
 
-  async collectMediaAssets(messages, includeVideos) {
-    const assets = [];
-    const mediaByMessage = new Map();
-    let assetIndex = 0;
-    let videoIndex = 0;
-    let unavailableVideos = 0;
-    const videoMessages = includeVideos
-      ? messages.filter(message => message.mediaHint === 'video')
-      : [];
-
-    for (const message of messages) {
-      const fetchedAssets = [];
-      const mediaItems = await this.getExportMediaItems(message);
-
-      if (includeVideos && message.mediaHint === 'video' && !mediaItems.some(media => media.kind === 'video')) {
-        videoIndex++;
-        this.showExportProgress(t('htmlVideoProgress', [String(videoIndex), String(videoMessages.length)]));
-        const captured = await this.captureVideoForMessage(message, mediaItems);
-        if (captured?.blob) {
-          mediaItems.unshift({
-            kind: 'video',
-            src: captured.src || `captured:${this.createMessageId(message)}`,
-            blob: captured.blob,
-            mimeType: captured.mimeType,
-            role: 'attachment',
-            index: 0
-          });
-        }
+  findAlbumMoreTile(messageElement) {
+    const tiles = this.getAlbumMediaTiles(messageElement);
+    const candidates = Array.from(messageElement.querySelectorAll('*')).filter(node => {
+      if (!/^\+\s*\d+$/.test(String(node.textContent || '').trim())) return false;
+      if (Array.from(node.children || []).some(child => /^\+\s*\d+$/.test(String(child.textContent || '').trim()))) return false;
+      if (node.closest('[data-testid*="quoted" i], [data-testid*="reaction" i], [data-testid*="sender" i], [data-testid*="author" i], [aria-label*="reaction" i]')) return false;
+      for (let parent = node; parent && parent !== messageElement; parent = parent.parentElement) {
+        if (tiles.some(tile => parent === tile || parent.contains(tile))) return true;
       }
+      return false;
+    });
+    // Keep the exact overlay node. An actionable ancestor may also contain the
+    // sender's +1 phone prefix, which is never the number of hidden attachments.
+    return candidates.sort((a, b) => Number(b.textContent.replace(/\D/g, '')) - Number(a.textContent.replace(/\D/g, '')))[0] || null;
+  }
 
-      for (const media of mediaItems) {
-        if (media.kind !== 'image' && (media.kind !== 'video' || !includeVideos)) continue;
+  getAlbumExpectedCount(messageElement, moreTile) {
+    const badge = /^\+\s*(\d+)$/.exec(String(moreTile?.textContent || '').trim());
+    const extra = Number(badge?.[1] || 0);
+    const visible = Math.max(4, this.getAlbumMediaTiles(messageElement).length);
+    return Math.min(100, Math.max(visible + extra, extra + 1));
+  }
 
-        try {
-          const blob = await this.fetchMediaBlob(media, media.kind === 'video' ? 20000 : 15000);
-          // WhatsApp inserts a transparent 42-byte GIF while lazy media is
-          // loading. It is not an attachment and must not be archived.
-          if (blob.size < 128) continue;
+  isGalleryNodeVisible(node) {
+    if (!(node instanceof Element) || node.closest('[aria-hidden="true"], [hidden], [inert]')) return false;
+    const style = getComputedStyle(node);
+    const rect = node.getBoundingClientRect();
+    return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity || 1) !== 0 &&
+      rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 &&
+      rect.top < (window.innerHeight || 10000) && rect.left < (window.innerWidth || 10000);
+  }
 
-          const mimeType = media.mimeType || blob.type || (media.kind === 'video' ? 'video/mp4' : 'image/jpeg');
-          if (!media.persistentKey) {
-            await this.persistMediaAsset(message, { ...media, mimeType }, blob, media);
-          }
-          fetchedAssets.push({
-            blob,
-            kind: media.kind,
-            mimeType,
-            source: media.src,
-            role: media.role,
-            isVideoPoster: Boolean(media.isVideoPoster)
-          });
-        } catch (error) {
-          console.warn('Unable to export media attachment:', error);
-        }
+  findMediaGalleryViewer() {
+    const selectors = '[data-testid="media-viewer"], [data-testid*="media-viewer" i], [data-animate-modal-body="true"], [data-animate-modal-popup="true"], [role="dialog"], [aria-modal="true"]';
+    const candidates = Array.from(document.querySelectorAll(selectors)).filter(node =>
+      this.isGalleryNodeVisible(node) && node.querySelector('img, video, [data-testid="video-content"], [data-testid="msg-video"]'));
+    const semantic = candidates.reverse().find(node => this.getActiveGalleryMedia(node));
+    if (semantic) return semantic;
+    // Recent WhatsApp builds can render a full-screen media portal without
+    // role=dialog or stable test ids. Recognize its controls and central stage.
+    const controls = document.querySelectorAll('[data-icon="x-viewer"], [data-icon*="media-viewer" i], [data-icon="chevron-left"], [data-icon="chevron-right"], [aria-label*="close" i], [aria-label*="关闭"]');
+    for (const control of controls) {
+      if (!this.isGalleryNodeVisible(control.closest('button, [role="button"]') || control)) continue;
+      for (let node = control.parentElement, depth = 0; node && node !== document.body && depth < 9; node = node.parentElement, depth++) {
+        if (node.id === 'app' || node.id === 'main' || node.querySelector('[data-testid="conversation-panel-body"], #main')) break;
+        if (!this.isGalleryNodeVisible(node) || !this.getActiveGalleryMedia(node)) continue;
+        const hasClose = node.querySelector('[data-icon="x-viewer"], [data-icon*="close" i], [aria-label*="close" i], [aria-label*="关闭"]');
+        const hasAction = node.querySelector('[data-icon*="download" i], [data-icon="chevron-left"], [data-icon="chevron-right"]');
+        if (hasClose && hasAction) return node;
       }
-
-      if (includeVideos && message.mediaHint === 'video' &&
-          !fetchedAssets.some(asset => asset.kind === 'video' && asset.role === 'attachment')) {
-        unavailableVideos++;
-      }
-
-      // A message bubble can contain both WhatsApp's tiny preview and the
-      // original image. Keep the original, while preserving genuine albums.
-      const largestImageSizeByRole = new Map();
-      fetchedAssets.filter(asset => asset.kind === 'image').forEach(asset => {
-        largestImageSizeByRole.set(asset.role, Math.max(largestImageSizeByRole.get(asset.role) || 0, asset.blob.size));
-      });
-      const messageAssets = fetchedAssets.filter(asset => {
-        const largestImageSize = largestImageSizeByRole.get(asset.role) || 0;
-        if (asset.kind !== 'image' || largestImageSize < 16 * 1024) return true;
-        return asset.blob.size >= Math.max(4 * 1024, largestImageSize * 0.15);
-      }).map(asset => ({
-        ...asset,
-        filename: `${String(++assetIndex).padStart(4, '0')}-${asset.isVideoPoster ? 'video-poster' : asset.kind}.${this.getMediaExtension(asset.mimeType, asset.kind)}`
-      }));
-
-      assets.push(...messageAssets);
-      mediaByMessage.set(this.createMessageId(message), messageAssets);
     }
+    return null;
+  }
 
-    return { assets, mediaByMessage, unavailableVideos };
+  async openAlbumViewer(root, tiles, badge) {
+    const photo = tiles.find(tile => !tile.matches('video, [data-testid="video-content"], [data-testid="msg-video"]') && !tile.querySelector('video, [data-testid="media-play"]'));
+    const targets = [];
+    if (photo) {
+      const image = photo.matches('img') ? photo : photo.querySelector('img');
+      if (image) targets.push({ node: image, offset: tiles.indexOf(photo), kind: 'photo-image' });
+      targets.push({ node: photo, offset: tiles.indexOf(photo), kind: 'photo-tile' });
+    }
+    targets.push({ node: badge, offset: Math.min(3, Math.max(0, tiles.length - 1)), kind: 'album-overlay' });
+    const attempts = [];
+    const seen = new Set();
+    for (const target of targets) {
+      if (seen.has(target.node) || !document.contains(root)) continue;
+      seen.add(target.node);
+      target.node.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      target.node.click();
+      attempts.push(target.kind);
+      for (let attempt = 0; attempt < 40; attempt++) {
+        await this.sleep(100);
+        const viewer = this.findMediaGalleryViewer();
+        if (viewer) return { viewer, initialOffset: target.offset, attempts };
+      }
+    }
+    return { viewer: null, initialOffset: 0, attempts };
+  }
+
+  getActiveGalleryMedia(viewer) {
+    if (!viewer) return null;
+    const candidates = Array.from(viewer.querySelectorAll('img, video, [data-testid="video-content"], [data-testid="msg-video"]')).filter(node => {
+      if (!this.isGalleryNodeVisible(node)) return false;
+      if (node.closest('[data-testid*="thumbnail" i], [data-testid*="filmstrip" i], [data-testid*="thumb-strip" i]')) return false;
+      const rect = node.getBoundingClientRect();
+      return rect.width > 120 && rect.height > 120;
+    }).sort((a, b) => {
+      const left = a.getBoundingClientRect(), right = b.getBoundingClientRect();
+      return right.width * right.height - left.width * left.height;
+    });
+    const node = candidates[0];
+    if (!node) return null;
+    const container = node.closest('[data-testid="video-content"], [data-testid="msg-video"]');
+    const isVideo = node.tagName?.toLowerCase() === 'video' || Boolean(container);
+    const mediaNode = isVideo ? (container || node).querySelector('video') || node : node;
+    const identityNode = mediaNode.closest('[data-media-id], [data-attachment-id]') || container || mediaNode;
+    return { kind: isVideo ? 'video' : 'image', node: mediaNode,
+      src: mediaNode.currentSrc || mediaNode.src || mediaNode.getAttribute('src') || '',
+      mimeType: mediaNode.getAttribute('type') || '',
+      filename: identityNode.getAttribute('data-filename') || mediaNode.getAttribute('alt') || '',
+      stableAttachmentId: identityNode.getAttribute('data-media-id') || identityNode.getAttribute('data-attachment-id') || '' };
+  }
+
+  getGalleryPosition(viewer) {
+    const text = String(viewer?.innerText || viewer?.textContent || '').replace(/\s+/g, ' ');
+    const match = text.match(/\b(\d{1,3})\s*(?:\/|of)\s*(\d{1,3})\b/i);
+    return match ? { current: Number(match[1]), total: Number(match[2]) } : null;
+  }
+
+  normalizeGalleryMediaPositions(items, positions, total) {
+    const complete = Number.isInteger(total) && total > 0 && positions?.size === total &&
+      Array.from({ length: total }, (_, index) => positions.has(index)).every(Boolean);
+    return Array.from(items || []).map(item => {
+      const { galleryPosition, ...media } = item;
+      if (!complete || !Number.isInteger(galleryPosition)) return { ...media, renditionGroupId: '' };
+      const index = Array.from(positions.entries()).filter(([position, kind]) => position < galleryPosition && kind === media.kind).length;
+      return { ...media, index, albumPosition: galleryPosition, isAlbumItem: true,
+        attachmentKey: 'album:' + media.kind + ':' + index,
+        stableAttachmentId: media.stableAttachmentId || 'album:position:' + galleryPosition,
+        renditionGroupId: media.kind + ':index:' + index };
+    });
+  }
+
+  findGalleryNavigationButton(viewer, direction) {
+    const iconPattern = direction === 'next' ? /^(?:chevron-right|media-next|arrow-right|next)$/i : /^(?:chevron-left|media-prev|arrow-left|previous)$/i;
+    const labelPattern = direction === 'next' ? /next|forward|下一|后一个|向右/i : /previous|prev|上一|前一个|向左/i;
+    const nodes = Array.from(viewer.querySelectorAll('button, [role="button"], [aria-label], [data-icon], [data-testid]'));
+    for (const node of nodes) {
+      const label = [node.getAttribute('aria-label'), node.getAttribute('title'), node.getAttribute('data-testid')].filter(Boolean).join(' ');
+      if (!iconPattern.test(node.getAttribute('data-icon') || '') && !labelPattern.test(label)) continue;
+      const button = node.closest('button, [role="button"], [tabindex]') || node;
+      if (this.isGalleryNodeVisible(button) && button.getAttribute('aria-disabled') !== 'true' && !button.disabled) return button;
+    }
+    return null;
+  }
+
+  async moveMediaGallery(viewer, direction) {
+    const before = this.getActiveGalleryMedia(viewer);
+    const beforePosition = this.getGalleryPosition(viewer)?.current;
+    const mediaKey = media => media ? media.kind + '|' + media.src + '|' + media.stableAttachmentId : '';
+    const beforeKey = mediaKey(before);
+    const button = this.findGalleryNavigationButton(viewer, direction);
+    if (button) button.click();
+    else {
+      viewer.focus?.({ preventScroll: true });
+      const target = document.activeElement && viewer.contains(document.activeElement) ? document.activeElement : viewer;
+      target.dispatchEvent(new KeyboardEvent('keydown', { key: direction === 'next' ? 'ArrowRight' : 'ArrowLeft', bubbles: true }));
+    }
+    let lastKey = '', stableSamples = 0;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      await this.sleep(100);
+      const nextViewer = this.findMediaGalleryViewer() || viewer;
+      const media = this.getActiveGalleryMedia(nextViewer);
+      const position = this.getGalleryPosition(nextViewer)?.current;
+      const key = mediaKey(media);
+      const moved = Number.isInteger(beforePosition)
+        ? position === beforePosition + (direction === 'next' ? 1 : -1)
+        : key && key !== beforeKey;
+      const itemChanged = key !== beforeKey || (media?.node && media.node !== before?.node);
+      const loaded = itemChanged && media && (media.kind === 'video' || (media.src && media.node?.complete !== false));
+      const state = position + '|' + key;
+      if (moved && loaded && state === lastKey) stableSamples++; else stableSamples = 0;
+      lastKey = state;
+      if (stableSamples >= 2) return { moved: true, viewer: nextViewer };
+      if (!moved && (button?.disabled || button?.getAttribute('aria-disabled') === 'true')) break;
+    }
+    return { moved: false, viewer: this.findMediaGalleryViewer() || viewer };
+  }
+
+  getAlbumMediaTiles(element) {
+    const markers = Array.from(element.querySelectorAll('[data-testid="image-thumb"], [data-testid="video-content"], [data-testid="msg-video"], img, video, [style*="background-image"]'))
+      .filter(node => !node.closest('[data-testid*="quoted" i], [data-testid*="document" i], [data-testid*="sender" i], [data-testid*="emoji" i], [data-emoji], [data-plain-text]') &&
+        !/avatar|profile|contact.photo/i.test([node.getAttribute('alt'), node.getAttribute('data-testid')].join(' ')));
+    return markers.filter(node => !markers.some(other => other !== node && other.contains(node)));
+  }
+
+  async captureExpandedAlbumMedia(message, { includeVideos = true } = {}) {
+    const root = message?.element;
+    const items = [];
+    if (!(root instanceof Element) || !document.contains(root)) return items;
+    const moreTile = this.findAlbumMoreTile(root);
+    if (!moreTile) return items;
+    // Viewer totals may span the entire chat. Only the bubble defines this group.
+    const expected = this.getAlbumExpectedCount(root, moreTile);
+    const tiles = this.getAlbumMediaTiles(root);
+    let viewer = null, observed = 0, skipped = 0, reason = '';
+    const positions = new Map();
+    const originalFocus = document.activeElement;
+    const opened = await this.openAlbumViewer(root, tiles, moreTile);
+    viewer = opened.viewer;
+    const initialOffset = opened.initialOffset;
+    if (!viewer) {
+      items.albumSummary = { expected, observed: 0, captured: 0, complete: false, reason: 'viewer-unavailable', badgeText: moreTile.textContent.trim(), openingAttempts: opened.attempts };
+      message.albumManifest = { ...items.albumSummary, items: [] };
+      const cached = Array.from(this.messageCache?.values() || []).find(candidate => candidate === message || this.areSameMessage(candidate, message));
+      if (cached && cached !== message) cached.albumManifest = message.albumManifest;
+      this.scheduleCacheSave?.();
+      return items;
+    }
+    let rewindIncomplete = false;
+    try {
+      for (let step = 0; step < initialOffset; step++) {
+        const moved = await this.moveMediaGallery(viewer, 'previous');
+        viewer = moved.viewer;
+        if (!moved.moved) {
+          // The clicked tile may already be the first item the viewer exposes.
+          // Keep whatever is reachable and walk forward instead of discarding
+          // the whole album (the old behaviour returned zero attachments).
+          rewindIncomplete = true;
+          break;
+        }
+      }
+      const start = this.getGalleryPosition(viewer)?.current;
+      const kindIndexes = new Map();
+      const seenKeys = new Set();
+      for (let offset = 0; offset < expected && !reason; offset++) {
+        if (this.historySync?.active && this.historySync.cancelled) { reason = 'cancelled'; break; }
+        const position = this.getGalleryPosition(viewer);
+        if (Number.isInteger(start) && position && position.current !== start + offset) { reason = 'position-mismatch'; break; }
+        const active = this.getActiveGalleryMedia(viewer);
+        if (!active) { reason = 'active-media-unavailable'; break; }
+        // Album children carry their own message ids, so comparing the viewer
+        // owner with the album's parent id would reject every real member.
+        // A repeated medium means the viewer wrapped around or ran past the
+        // album; stop there rather than leaking a neighbouring message's media.
+        const activeKey = active.kind + '|' + active.src + '|' + active.stableAttachmentId;
+        if (active.src && seenKeys.has(activeKey)) { reason = 'album-end'; break; }
+        seenKeys.add(activeKey);
+        const index = kindIndexes.get(active.kind) || 0;
+        kindIndexes.set(active.kind, index + 1);
+        positions.set(offset, active.kind);
+        observed++;
+        const item = { ...active, node: undefined, role: 'attachment', index, galleryPosition: offset, albumPosition: offset, isAlbumItem: true,
+          stableAttachmentId: active.stableAttachmentId || 'album:position:' + offset,
+          src: active.src || 'gallery:position:' + offset, attachmentKey: 'album:' + active.kind + ':' + index };
+        if (active.kind === 'video' && !includeVideos) skipped++;
+        else {
+          try {
+            if (active.kind === 'video') {
+              const captured = await this.captureVideoForMessage(message, [item], index, viewer);
+              if (!captured?.blob) throw new Error('Gallery video was unavailable');
+              Object.assign(item, captured);
+            } else item.blob = await this.fetchMediaBlob(item, 15000);
+            item.mimeType = item.blob.type || item.mimeType;
+          } catch (error) { item.captureError = String(error.message || error); }
+          items.push(item);
+        }
+        if (offset + 1 >= expected) break;
+        const moved = await this.moveMediaGallery(viewer, 'next');
+        viewer = moved.viewer;
+        if (!moved.moved) { reason = 'navigation-incomplete'; break; }
+      }
+    } finally {
+      const closeButton = Array.from(viewer.querySelectorAll('button, [role="button"], [aria-label], [data-icon], [data-testid]')).find(node => {
+        const label = [node.getAttribute('aria-label'), node.getAttribute('title'), node.getAttribute('data-testid'), node.getAttribute('data-icon')].filter(Boolean).join(' ');
+        return /close|dismiss|x-viewer|关闭/i.test(label) && this.isGalleryNodeVisible(node) && !node.disabled;
+      });
+      if (closeButton) (closeButton.closest('button, [role="button"]') || closeButton).click();
+      else viewer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      if (originalFocus?.isConnected) originalFocus.focus?.({ preventScroll: true });
+    }
+    if (rewindIncomplete && observed < expected && !reason) reason = 'album-start-unavailable';
+    const normalized = this.normalizeGalleryMediaPositions(items, positions, expected);
+    const captured = normalized.filter(item => item.blob?.size > 0).length;
+    normalized.albumSummary = { expected, observed, captured, skipped,
+      complete: !reason && observed === expected && captured + skipped === expected, reason, badgeText: moreTile.textContent.trim(), openingAttempts: opened.attempts };
+    for (const item of normalized) if (item.blob) await this.persistMediaAsset(message, item, item.blob, item);
+    message.albumManifest = { ...normalized.albumSummary, items: normalized.map(({ blob, ...item }) => item) };
+    const cached = Array.from(this.messageCache?.values() || []).find(candidate => candidate === message || this.areSameMessage(candidate, message));
+    if (cached && cached !== message) cached.albumManifest = message.albumManifest;
+    this.scheduleCacheSave?.();
+    return normalized;
+  }
+
+  async collectMediaAssets(messages, options = {}) {
+    const includeVideos = typeof options === 'boolean' ? options : options.includeVideos !== false;
+    const includeOther = typeof options !== 'object' || options.includeOther !== false;
+    const assets = [], mediaByMessage = new Map(), unavailableImagesByMessage = new Map(), albumStatusByMessage = new Map();
+    let assetIndex = 0, unavailableVideos = 0, unavailableAttachments = 0, incompleteAlbums = 0;
+    for (const message of messages) {
+      const messageId = this.createMessageId(message);
+      let gallery = [];
+      message.exportFailures = [];
+      const local = await this.getWhatsAppLocalMedia(message).catch(() => null);
+      if (local?.kind === 'album') {
+        // WhatsApp's own association table lists every album member, including
+        // the hidden ones the "+N" overlay never renders. Do not disturb the
+        // chat with the gallery viewer when that authoritative list is present.
+        local.albumSummary.skipped = includeVideos ? 0 : local.items.filter(item => item.kind === 'video').length;
+        message.albumManifest = {
+          ...local.albumSummary,
+          items: local.items.map(({ blob, ...item }) => item)
+        };
+      } else if (!local?.authoritative) {
+        try { gallery = await this.captureExpandedAlbumMedia(message, { includeVideos }); }
+        catch (error) {
+          message.exportFailures.push({ stage: 'album-expansion', reason: String(error.message || error) });
+          console.warn('Unable to expand WhatsApp media album:', error);
+        }
+      }
+      const base = await this.getExportMediaItems(message, local);
+      const mediaItems = this.mergeAlbumMediaItems(base, gallery, message.albumManifest);
+      message.exportMedia = mediaItems.map(({ blob, node, persistentKey, ...media }) => media);
+      const fetched = [];
+      for (const media of mediaItems) {
+        const kind = media.kind || inferAttachmentKind(media);
+        if (!['image', 'video', 'audio', 'file'].includes(kind) || (kind === 'video' && !includeVideos) ||
+          (!includeOther && ['audio', 'file'].includes(kind))) continue;
+        try {
+          let captured;
+          if (kind === 'video') {
+            if (media.role !== 'attachment') continue;
+            if (media.localFilehash && !media.blob) {
+              // A metadata-only album member normally comes straight from
+              // WhatsApp's decrypted cache. If that entry was evicted, opening
+              // the matching bubble video may repopulate it; accept the result
+              // only when its byte size proves it is the same attachment.
+              let cachedBlob = null;
+              try { cachedBlob = await this.fetchMediaBlob(media, 20000); } catch (_) { /* fall through */ }
+              if (!cachedBlob && media.localSize) {
+                const roots = this.getVideoContainers(message.element);
+                const root = roots[media.index || 0];
+                if (root) {
+                  try {
+                    const candidate = await this.captureVideoForMessage(message, [media], media.index || 0, root);
+                    if (candidate?.blob?.size === media.localSize) cachedBlob = candidate.blob;
+                  } catch (_) { /* report the original cache failure below */ }
+                }
+              }
+              if (!cachedBlob) throw new Error('WhatsApp media cache entry is unavailable');
+              captured = { blob: cachedBlob, src: media.src };
+            } else {
+              const roots = this.getVideoContainers(message.element);
+              const root = media.isAlbumItem ? null : roots[media.index || 0];
+              // An already captured gallery Blob is authoritative; never restore
+              // another cached video merely because it occupies the same index.
+              captured = media.blob ? media : await this.captureVideoForMessage(message, [media], media.index || 0, root || message.element);
+            }
+          } else if (kind === 'file' || kind === 'audio') captured = await this.captureAttachmentForMessage(message, { ...media, kind });
+          else if (kind === 'image') {
+            try {
+              captured = { blob: await this.fetchMediaBlob(media, 20000), src: media.src };
+            } catch (error) {
+              // An expired signed URL can still fall back to the rendered
+              // bubble for a single image; album tiles are ambiguous by index.
+              if (media.isAlbumItem || !media.localFilehash) throw error;
+              const live = this.getLiveMediaItems(message).find(item =>
+                item.role === 'attachment' && item.kind === 'image' && item.index === (media.index || 0)
+              );
+              if (!live) throw error;
+              captured = { blob: await this.fetchMediaBlob(live, 20000), src: live.src };
+            }
+          } else captured = { blob: await this.fetchMediaBlob(media, 20000), src: media.src };
+          const blob = captured?.blob;
+          await this.validateAttachmentBlob({ ...media, kind, blob });
+          const mimeType = blob.type || captured.mimeType || media.mimeType || '';
+          const filename = media.filename || captured.filename || '';
+          if (!media.persistentKey) await this.persistMediaAsset(message, { ...media, kind, mimeType, filename }, blob, media);
+          fetched.push({ ...media, blob, kind, mimeType, filename, source: captured.src || media.src });
+        } catch (error) {
+          if (kind === 'video') unavailableVideos++;
+          else {
+            unavailableAttachments++;
+            if (kind === 'image') unavailableImagesByMessage.set(messageId, (unavailableImagesByMessage.get(messageId) || 0) + 1);
+          }
+          message.exportFailures.push({ kind, filename: media.filename || '', index: media.index,
+            stage: media.captureDiagnostics?.stage || (media.isAlbumItem ? 'album-item' : 'attachment-fetch'),
+            reason: String(error.message || error), capture: media.captureDiagnostics || null });
+          console.warn('Unable to export attachment:', media.filename || media.src, error);
+        }
+      }
+      const messageAssets = chooseBestAttachmentRenditions(fetched).map(asset => {
+        const prefix = String(++assetIndex).padStart(4, '0');
+        const filename = asset.kind === 'file' || asset.kind === 'audio'
+          ? prefix + '-' + safeAttachmentFilename(asset.filename, 'attachment-' + prefix, asset.mimeType)
+          : prefix + '-' + (asset.isVideoPoster ? 'video-poster' : asset.kind) + '.' + this.getMediaExtension(asset.mimeType, asset.kind, asset.filename);
+        return { ...asset, filename };
+      });
+      const summary = gallery.albumSummary || message.albumManifest;
+      if (summary?.expected) {
+        const savedItems = new Set(messageAssets.filter(asset => asset.role === 'attachment' && ['image', 'video'].includes(asset.kind) && !asset.isVideoPoster)
+          .map(asset => asset.kind + ':' + asset.index));
+        const saved = savedItems.size;
+        const complete = summary.observed >= summary.expected && saved + (includeVideos ? 0 : summary.skipped || 0) >= summary.expected;
+        const status = { expected: summary.expected, observed: summary.observed || 0, saved, complete,
+          reason: complete ? '' : summary.reason || 'attachment-capture-incomplete',
+          badgeText: summary.badgeText || '', openingAttempts: summary.openingAttempts || [] };
+        albumStatusByMessage.set(messageId, status);
+        if (!complete) incompleteAlbums++;
+      }
+      assets.push(...messageAssets);
+      mediaByMessage.set(messageId, messageAssets);
+    }
+    return { assets, mediaByMessage, unavailableVideos, unavailableAttachments, unavailableImagesByMessage, albumStatusByMessage, incompleteAlbums };
   }
 
   escapeHtml(value) {
@@ -2708,7 +4206,7 @@ class WhatsAppAI {
     })[character]);
   }
 
-  createConversationHtml(messages, mediaByMessage, range = null) {
+  createConversationHtml(messages, mediaByMessage, range = null, { unavailableImagesByMessage = new Map(), albumStatusByMessage = new Map() } = {}) {
     const title = document.querySelector('[data-testid="conversation-info-header-chat-title"]')?.textContent?.trim() || 'WhatsApp Conversation';
     const coverage = this.getMessageCoverage(messages);
     const rangeSummary = range
@@ -2719,8 +4217,9 @@ class WhatsAppAI {
         this.escapeHtml(coverage?.last.timestamp || t('historyDateUnknown')) + '</div></section>'
       : '';
     const messageHtml = rangeSummary + messages.map(message => {
-      const assets = mediaByMessage.get(this.createMessageId(message)) || [];
-      const getAssetSource = asset => `media/${encodeURIComponent(asset.filename)}`;
+      const messageId = this.createMessageId(message);
+      const assets = mediaByMessage.get(messageId) || [];
+      const getAssetSource = asset => asset.dataUrl || ('media/' + encodeURIComponent(asset.filename));
       const renderMediaGroup = (role, videoExpected) => {
         const group = assets.filter(asset => asset.role === role);
         const videos = group.filter(asset => asset.kind === 'video');
@@ -2728,26 +4227,78 @@ class WhatsAppAI {
           .sort((a, b) => b.blob.size - a.blob.size);
         const images = group.filter(asset => asset.kind === 'image' && !asset.isVideoPoster);
         const poster = posters[0];
-
+        const videoNotice = this.escapeHtml(t('exportVideoUnavailable'));
         const videoHtml = videos.map(asset => {
-          const posterAttribute = poster ? ` poster="${getAssetSource(poster)}"` : '';
-          return `<video controls preload="metadata"${posterAttribute} src="${getAssetSource(asset)}"></video>`;
+          const matchingPoster = posters.find(item => item.attachmentKey && item.attachmentKey === asset.attachmentKey) || poster;
+          const posterAttribute = matchingPoster ? ' poster="' + getAssetSource(matchingPoster) + '"' : '';
+          return '<video controls preload="metadata"' + posterAttribute + ' src="' + getAssetSource(asset) + '"></video>';
         }).join('');
         const imageHtml = images.map(asset =>
-          `<img src="${getAssetSource(asset)}" alt="${this.escapeHtml(t('exportImageAlt'))}">`
+          '<img src="' + getAssetSource(asset) + '" alt="' + this.escapeHtml(t('exportImageAlt')) + '">'
         ).join('');
 
-        if (videoHtml) return `${videoHtml}${imageHtml}`;
+        const describedVideos = (message.exportMedia || message.media || []).filter(item =>
+          (item.role || 'attachment') === role && item.kind === 'video').length;
+        const missingVideos = Math.max(0, describedVideos - videos.length);
+        if (videoHtml) return videoHtml + (missingVideos ? '<div class="media-warning">' + videoNotice + '</div>' : '') + imageHtml;
         if (videoExpected && poster) {
-          return `<figure class="video-unavailable"><img src="${getAssetSource(poster)}" alt="${this.escapeHtml(t('exportVideoPosterAlt'))}"><figcaption>${this.escapeHtml(t('exportVideoUnavailable'))}</figcaption></figure>${imageHtml}`;
+          return '<figure class="video-unavailable"><img src="' + getAssetSource(poster) + '" alt="' +
+            this.escapeHtml(t('exportVideoPosterAlt')) + '"><figcaption>' + videoNotice + '</figcaption></figure>' + imageHtml;
         }
-        if (videoExpected && !imageHtml) {
-          return `<div class="media-warning">${this.escapeHtml(t('exportVideoUnavailable'))}</div>`;
-        }
-        return `${posters.map(asset => `<img src="${getAssetSource(asset)}" alt="${this.escapeHtml(t('exportImageAlt'))}">`).join('')}${imageHtml}`;
+        if (videoExpected) return '<div class="media-warning">' + videoNotice + '</div>' + imageHtml;
+        return posters.map(asset => '<img src="' + getAssetSource(asset) + '" alt="' +
+          this.escapeHtml(t('exportImageAlt')) + '">').join('') + imageHtml;
       };
-      const mediaHtml = renderMediaGroup('attachment', message.mediaHint === 'video');
-      const quoteAssetsHtml = renderMediaGroup('quoted', message.quote?.mediaHint === 'video');
+      const renderOtherAttachments = role => {
+        const descriptors = (message.exportMedia || message.media || []).filter(media =>
+          media.role === role && ['audio', 'file'].includes(media.kind || inferAttachmentKind({
+            mimeType: media.mimeType, filename: media.filename, src: media.src
+          }))
+        );
+        const available = assets.filter(asset => asset.role === role && ['audio', 'file'].includes(asset.kind));
+        const used = new Set();
+        return descriptors.map(descriptor => {
+          const kind = descriptor.kind || inferAttachmentKind({
+            mimeType: descriptor.mimeType, filename: descriptor.filename, src: descriptor.src
+          });
+          const asset = available.find(candidate => {
+            if (used.has(candidate) || candidate.kind !== kind) return false;
+            if (descriptor.stableAttachmentId) return candidate.stableAttachmentId === descriptor.stableAttachmentId;
+            if (descriptor.src && candidate.source === descriptor.src) return true;
+            if (descriptor.attachmentKey && candidate.attachmentKey === descriptor.attachmentKey) return true;
+            return Number.isInteger(descriptor.index) && candidate.index === descriptor.index;
+          });
+          const filename = this.escapeHtml(asset?.filename || descriptor.filename || t('exportAttachment'));
+          if (!asset) {
+            return '<div class="attachment-note unavailable"><strong>' + filename + '</strong><span>' +
+              this.escapeHtml(t('exportAttachmentUnavailable')) + '</span></div>';
+          }
+          used.add(asset);
+          const source = getAssetSource(asset);
+          const link = '<a download="' + this.escapeHtml(asset.filename) + '" href="' + source + '">' + filename + '</a>';
+          return kind === 'audio'
+            ? '<div class="audio-attachment"><audio controls preload="metadata" src="' + source + '"></audio>' + link + '</div>'
+            : '<div class="file-attachment">' + link + '</div>';
+        }).join('');
+      };
+      const descriptors = message.exportMedia || message.media || [];
+      const hasVideo = items => items.some(media => (media.kind || inferAttachmentKind({
+        mimeType: media.mimeType, filename: media.filename, src: media.src
+      })) === 'video');
+      const attachmentVideoExpected = message.mediaHint === 'video' || hasVideo(descriptors.filter(media => media.role !== 'quoted'));
+      const mediaHtml = renderMediaGroup('attachment', attachmentVideoExpected) + renderOtherAttachments('attachment');
+      const album = albumStatusByMessage.get(messageId);
+      const albumWarning = album && !album.complete
+        ? '<div class="media-warning">' + this.escapeHtml(t('exportAlbumIncomplete', [String(album.expected), String(album.saved)])) + '</div>' : '';
+      const missingImageCount = unavailableImagesByMessage.get(messageId) || 0;
+      const missingImagesHtml = missingImageCount
+        ? '<div class="media-warning">' + this.escapeHtml(t('exportMissingImages', [String(missingImageCount)])) + '</div>'
+        : '';
+      const quoteVideoExpected = message.quote?.mediaHint === 'video' ||
+        hasVideo(descriptors.filter(media => media.role === 'quoted')) || hasVideo(message.quote?.media || []);
+      const quoteAssetsHtml = renderMediaGroup('quoted', quoteVideoExpected) + renderOtherAttachments('quoted');
+
+
       const quoteHtml = message.quote ? `<aside class="quoted-message">
         <div class="quoted-label">↩ ${this.escapeHtml(message.quote.sender || t('exportQuotedMessage'))}</div>
         ${message.quote.text ? `<div class="quoted-text">${this.escapeHtml(message.quote.text).replace(/\n/g, '<br>')}</div>` : ''}
@@ -2758,7 +4309,7 @@ class WhatsAppAI {
         <div class="meta">${this.escapeHtml(message.sender)} · ${this.escapeHtml(message.timestamp)}</div>
         ${quoteHtml}
         <div class="text">${this.escapeHtml(message.text).replace(/\n/g, '<br>')}</div>
-        <div class="media">${mediaHtml}</div>
+        <div class="media">${mediaHtml}${missingImagesHtml}${albumWarning}</div>
       </article>`;
     }).join('\n');
 
@@ -2780,8 +4331,10 @@ class WhatsAppAI {
     .quoted-label { color:#008069; font-size:12px; font-weight:700; } .quoted-text { color:#3b4a54; font-size:13px; margin-top:3px; }
     .quoted-media { display:flex; gap:6px; margin-top:6px; } .quoted-media img, .quoted-media video { max-height:100px; max-width:180px; }
     img, video { border-radius:6px; max-height:480px; max-width:100%; } video { background:#000; }
-    .video-unavailable { margin:0; position:relative; } .video-unavailable figcaption, .media-warning { background:#fff3cd; border-radius:4px; color:#664d03; font-size:12px; margin-top:5px; padding:6px 8px; }
-    @media print { body { background:#fff; } main { max-width:none; padding:0; } .message { break-inside:avoid; } }
+    .video-unavailable { margin:0; position:relative; } .video-unavailable figcaption, .media-warning, .attachment-note.unavailable { background:#fff3cd; border-radius:4px; color:#664d03; font-size:12px; margin-top:5px; padding:6px 8px; }
+    .file-attachment, .audio-attachment, .attachment-note { background:#f5f7f8; border:1px solid #d7e0e4; border-radius:5px; padding:8px 10px; }
+    .audio-attachment { display:grid; gap:5px; max-width:420px; } .audio-attachment audio { max-width:100%; }
+    .attachment-note { display:flex; flex-wrap:wrap; gap:6px 12px; } .attachment-note span { color:#667781; }
   </style>
 </head>
 <body><main><header><h1>${this.escapeHtml(title)}</h1><div>${this.escapeHtml(t('exportGeneratedOn'))}: ${this.escapeHtml(new Date().toLocaleString())}</div></header>${messageHtml}</main></body>
@@ -2790,17 +4343,33 @@ class WhatsAppAI {
 
   async exportHtmlArchive(messages, range = null) {
     this.showNotification(t('notifyPreparingMedia'), 'info');
-    const { assets, mediaByMessage, unavailableVideos } = await this.collectMediaAssets(messages, true);
+    const { assets, mediaByMessage, unavailableVideos, unavailableAttachments, unavailableImagesByMessage, albumStatusByMessage, incompleteAlbums } =
+      await this.collectMediaAssets(messages, { includeVideos: true, includeOther: true });
     const zip = new JSZip();
 
-    zip.file('index.html', this.createConversationHtml(messages, mediaByMessage, range));
-    assets.forEach(asset => zip.file(`media/${asset.filename}`, asset.blob));
+    const html = this.createConversationHtml(messages, mediaByMessage, range, { unavailableImagesByMessage, albumStatusByMessage });
+    zip.file('index.html', html);
+    zip.file('export-info.json', JSON.stringify({
+      schemaVersion: 2, extensionVersion: typeof chrome !== 'undefined' ? chrome.runtime?.getManifest?.().version || '' : '',
+      generatedAt: new Date().toISOString(), messages: messages.length,
+      savedAttachments: assets.length, unavailableVideos, unavailableAttachments, incompleteAlbums
+    }, null, 2));
+    zip.file('attachments.json', JSON.stringify(messages.map(message => ({
+      messageId: this.createMessageId(message), sender: message.sender, timestamp: message.timestamp,
+      album: albumStatusByMessage.get(this.createMessageId(message)) || null,
+      failures: message.exportFailures || [],
+      attachments: (message.exportMedia || []).map(media => ({ kind: media.kind, filename: media.filename || '',
+        index: media.index, albumPosition: media.albumPosition })),
+      saved: (mediaByMessage.get(this.createMessageId(message)) || []).map(asset => ({
+        kind: asset.kind, filename: 'media/' + asset.filename, index: asset.index, albumPosition: asset.albumPosition
+      }))
+    })), null, 2));
+    messages.forEach(message => { delete message.exportMedia; delete message.exportFailures; });
+    assets.forEach(asset => zip.file('media/' + asset.filename, asset.blob));
 
     const archive = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
     this.downloadBlob(archive, this.getExportFilePrefix(range) + '.zip');
-    if (unavailableVideos > 0) {
-      this.showNotification(t('htmlVideoUnavailableSummary', [String(unavailableVideos)]), 'info');
-    }
+    return { unavailableVideos, unavailableAttachments, incompleteAlbums };
   }
 
   sanitizeWordText(value) {
@@ -2810,18 +4379,37 @@ class WhatsAppAI {
   }
 
   async getWordImageCandidates(message) {
-    const items = (await this.getExportMediaItems(message))
-      .filter(media => media.kind === 'image' && (media.src || media.blob instanceof Blob));
-    const seenSources = new Set();
-    return items.filter(media => {
-      if (seenSources.has(media.src)) return false;
-      seenSources.add(media.src);
-      return true;
-    });
+    const local = await this.getWhatsAppLocalMedia(message).catch(() => null);
+    const galleryItems = !local?.authoritative && message.element instanceof Element
+      ? await this.captureExpandedAlbumMedia(message, { includeVideos: false })
+      : [];
+    const items = this.mergeAlbumMediaItems(await this.getExportMediaItems(message, local), galleryItems, message.albumManifest);
+    const seen = new Set();
+    return items.filter(media => media.kind === 'image' && !media.isVideoPoster && (media.src || media.blob instanceof Blob))
+      .filter(media => {
+        const identity = this.getMediaScopedIdentity(media, media.index);
+        if (seen.has(identity)) return false;
+        seen.add(identity);
+        return true;
+      });
   }
 
+
   async fetchMediaBlob(media, timeoutMs = 15000) {
-    if (media.blob instanceof Blob) return media.blob;
+    if (media.blob instanceof Blob) return this.validateAttachmentBlob(media);
+    if (media.localFilehash) {
+      const cached = await this.readWhatsAppCachedMedia(media.localFilehash, media.mimeType);
+      if (cached) return this.validateAttachmentBlob({ ...media, blob: cached });
+    }
+    if (this.canDirectDownloadWhatsAppMedia(media)) {
+      const downloaded = await this.downloadWhatsAppMediaDirect(media);
+      if (downloaded) return this.validateAttachmentBlob({ ...media, blob: downloaded });
+    }
+    if (!media.src || /^(?:attachment:|gallery:|persistent:|whatsapp-cache:)/i.test(media.src)) {
+      throw new Error(media.localFilehash
+        ? 'WhatsApp media cache entry is unavailable'
+        : 'Attachment requires a scoped download');
+    }
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -2834,8 +4422,7 @@ class WhatsAppAI {
       });
       if (!response.ok) throw new Error(`Media request failed with ${response.status}`);
       const blob = await response.blob();
-      if (blob.size < 128) throw new Error('Media response was an empty placeholder');
-      return blob;
+      return await this.validateAttachmentBlob({ ...media, blob });
     } finally {
       clearTimeout(timeout);
     }
@@ -2868,19 +4455,16 @@ class WhatsAppAI {
       console.warn('Unable to fetch image for Word export:', result.error);
     });
 
-    // WhatsApp exposes a tiny preview and a full image for the same attachment.
-    // Compare within each role so a quoted thumbnail never removes the message's
-    // own attachment (or vice versa).
-    const largestByRole = new Map();
-    valid.forEach(result => {
-      const role = result.media.role || 'attachment';
-      largestByRole.set(role, Math.max(largestByRole.get(role) || 0, result.blob.size));
-    });
-    return valid.filter(result => {
-      const largest = largestByRole.get(result.media.role || 'attachment') || 0;
-      if (largest < 16 * 1024) return true;
-      return result.blob.size >= Math.max(4 * 1024, largest * 0.15);
-    });
+    const bestRenditions = chooseBestAttachmentRenditions(valid.map(result => ({
+      ...result,
+      kind: 'image',
+      source: result.media.src,
+      role: result.media.role || 'attachment',
+      attachmentKey: result.media.attachmentKey,
+      stableAttachmentId: result.media.stableAttachmentId,
+      renditionGroupId: result.media.renditionGroupId
+    })));
+    return bestRenditions.map(({ media, blob }) => ({ media, blob }));
   }
 
   async prepareWordImage(blob) {
@@ -2967,10 +4551,11 @@ class WhatsAppAI {
         })
       );
     }
-    const candidatesByMessage = await Promise.all(messages.map(async message => ({
-      message,
-      media: await this.getWordImageCandidates(message)
-    })));
+    const candidatesByMessage = [];
+    // Album scans drive WhatsApp's single global viewer, so process messages serially.
+    for (const message of messages) {
+      candidatesByMessage.push({ message, media: await this.getWordImageCandidates(message) });
+    }
     const totalImages = candidatesByMessage.reduce((total, entry) => total + entry.media.length, 0);
     let processedImages = 0;
     let embeddedImages = 0;
@@ -2986,6 +4571,13 @@ class WhatsAppAI {
       }));
 
       const bestImages = await this.fetchBestWordImages(media);
+      const failedImages = Math.max(0, media.length - bestImages.length);
+      skippedImages += failedImages;
+      if (failedImages) children.push(new Paragraph({ text: t('exportMissingImages', [String(failedImages)]) }));
+      const album = message.albumManifest;
+      if (album && !album.complete) children.push(new Paragraph({
+        text: t('exportAlbumIncomplete', [String(album.expected), String(album.captured || 0)])
+      }));
       await Promise.all(bestImages.map(asset => asset.media.persistentKey
         ? Promise.resolve()
         : this.persistMediaAsset(message, asset.media, asset.blob, asset.media)));

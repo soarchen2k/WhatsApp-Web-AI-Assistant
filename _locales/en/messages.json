@@ -143,7 +143,7 @@
   "exportDateRangeRequired": { "message": "Select both a start date and an end date, or leave both blank." },
   "exportDateRangeInvalid": { "message": "The start date must be on or before the end date." },
   "exportHtmlTitle": { "message": "HTML archive" },
-  "exportHtmlDetail": { "message": "Images and videos · Opens offline in a browser" },
+  "exportHtmlDetail": { "message": "ZIP with original PDF/documents, images, videos, audio and album items · Opens offline" },
   "exportWordTitle": { "message": "Word document" },
   "exportWordDetail": { "message": "Images only · Best for editing and printing" },
   "btnCancel": { "message": "Cancel" },
@@ -161,6 +161,25 @@
   },
   "exportVideoPosterAlt": { "message": "WhatsApp video poster" },
   "exportVideoUnavailable": { "message": "Video could not be retrieved from the current WhatsApp session" },
+  "exportAttachment": { "message": "Attachment" },
+  "exportAttachmentUnavailable": { "message": "This attachment could not be retrieved from the current WhatsApp session" },
+  "exportAlbumIncomplete": {
+    "message": "Album incomplete: expected $COUNT$ items, saved $SAVED$.",
+    "placeholders": { "count": { "content": "$1" }, "saved": { "content": "$2" } }
+  },
+  "exportAttachmentCaptureProgress": {
+    "message": "Capturing attachment: $FILENAME$",
+    "placeholders": { "filename": { "content": "$1" } }
+  },
+  "notifyAlbumIncomplete": {
+    "message": "$COUNT$ messages contain incomplete albums; expected and saved item counts are marked in the archive.",
+    "placeholders": { "count": { "content": "$1" } }
+  },
+  "exportMissingImages": { "message": "$COUNT$ image attachments could not be retrieved.", "placeholders": { "count": { "content": "$1" } } },
+  "htmlAttachmentUnavailableSummary": {
+    "message": "$COUNT$ attachments could not be retrieved and are marked in the archive.",
+    "placeholders": { "count": { "content": "$1" } }
+  },
   "wordExportPreparing": { "message": "Analyzing images for the Word document..." },
   "wordExportImageProgress": {
     "message": "Optimizing Word images: $CURRENT$ / $TOTAL$",
@@ -292,7 +311,7 @@
 
   "helpFeaturesTitle": { "message": "✨ Features" },
   "helpFeatureExportTitle": { "message": "Export Conversations" },
-  "helpFeatureExportDesc": { "message": "Select a date range and export WhatsApp conversations as an HTML ZIP with images and videos, or as a Word document with images only." },
+  "helpFeatureExportDesc": { "message": "Select a date range and export an HTML ZIP with retrievable original PDF/document attachments, images, videos, audio, and multi-item albums, or a Word document with images only." },
   "helpFeatureAiTitle": { "message": "AI Response Generation" },
   "helpFeatureAiDesc": { "message": "Generate contextually appropriate responses using your choice of Google Gemini or DeepSeek, based on conversation history." },
   "helpFeatureIntegrationTitle": { "message": "Smart Integration" },
@@ -306,6 +325,10 @@
   "helpExportStep2": { "message": "Click the green floating AI button (bottom-right corner)" },
   "helpExportStep3": { "message": "Select \"Export Conversation\"" },
   "helpExportStep4": { "message": "Optionally select both dates, then choose HTML ZIP or Word format" },
+  "helpExportFormats": { "message": "HTML ZIP includes original PDF/document attachments and individual items from multi-item albums when retrievable; unavailable attachments and incomplete albums are marked. Extract the ZIP and open index.html to browse offline. Word includes images only; videos, documents, and audio are excluded." },
+  "helpExportRecovery": { "message": "PDF cards may open a preview: export uses its exact local PDF URL or tries the preview toolbar Download control, capturing verified local popup/anchor previews while preserving DOCX direct downloads. Album counts use standalone +N overlays rather than sender phone prefixes; opening retries the inner image, tile, and overlay and detects controls in separate viewer portals." },
+  "helpExportDiagnostics": { "message": "In the ZIP, attachments.json records actual failure reasons/stages and album opening attempts; export-info.json includes the extension version and release summary." },
+  "helpExportLimitations": { "message": "Attachment retrieval is best effort. Unavailable local files, unsupported preview controls, or changed WhatsApp layouts may leave attachments or albums incomplete. These fixes have not been verified in a live WhatsApp session; complete exports are not guaranteed." },
 
   "helpGeneratingTitle": { "message": "Generating AI Responses" },
   "helpGenerateStep1": { "message": "Make sure you've selected an AI provider and configured its API key" },
@@ -395,6 +418,8 @@
   "helpPrivacyItem4": { "message": "The extension operates no data server; your selected AI provider handles requests according to its own retention and privacy policy" },
   "helpPrivacyItem5": { "message": "The extension only runs on web.whatsapp.com" },
   "helpPrivacyItem6": { "message": "Local storage scope: chat text is cached unencrypted in Chrome local storage (about 2 MB per chat, 8 MB total), and decrypted images/videos used for exports are stored unencrypted in the web.whatsapp.com IndexedDB database \"whatsapp-ai-export-media\" (256 MB budget); the media records are wiped automatically after each export finishes, and clearing the message cache or the browser's site data removes everything" },
+  "helpPrivacyItem7": { "message": "To recover original PDFs, documents, and album members, the extension reads WhatsApp Web's own local \"model-storage\" metadata and decrypted \"lru-media-array-buffer-cache\". These reads stay on this device, are not uploaded, and never modify WhatsApp's stores" },
+  "helpPrivacyItem8": { "message": "If an original was evicted from that cache, the extension may download its encrypted bytes from WhatsApp's signed CDN URL on *.whatsapp.net and decrypt them locally with the message media key; the recovered file is only used for your export and is never uploaded" },
 
   "helpVersionHistoryTitle": { "message": "📝 Version History" },
   "helpVersion1": { "message": "<strong>v1.0</strong> - Initial release with conversation export and AI response generation" },
@@ -405,6 +430,9 @@
   "helpVersion6": { "message": "<strong>v1.6</strong> - Added date-range synchronization, filtered exports, and persistent local media caching" },
   "helpVersion7": { "message": "<strong>v1.6.3</strong> - The AI response menu entry is temporarily disabled while auto-reply is being reworked; exports and settings are unchanged" },
   "helpVersion8": { "message": "<strong>v1.6.4</strong> - Decrypted media cached for an export is now wiped from local storage as soon as the export finishes, so nothing lingers on disk" },
+  "helpVersion9": { "message": "<strong>v1.6.7</strong> - PDF preview recovery preserves DOCX direct downloads; exact +N album counts and viewer opening retries; ZIP failure diagnostics, album opening attempts, and version summary" },
+  "helpVersion10": { "message": "<strong>v1.6.8</strong> - Original PDFs/DOCX (including files you sent) are recovered from WhatsApp's local decrypted media store; every album member comes from WhatsApp's own association table; document page thumbnails are no longer exported in place of the file" },
+  "helpVersion11": { "message": "<strong>v1.6.9</strong> - Media evicted from WhatsApp's local cache is downloaded from the signed CDN URL and decrypted locally with the message media key, with encrypted hash, plaintext hash, and size verification" },
 
   "helpSupportTitle": { "message": "📞 Support" },
   "helpSupportDesc": { "message": "For issues, suggestions, or contributions, please check the extension's documentation or create an issue in the project repository." }
