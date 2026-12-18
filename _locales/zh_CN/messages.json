@@ -113,6 +113,8 @@
     "placeholders": { "count": { "content": "$1" } }
   },
   "notifyExportMediaWiped": { "message": "导出完成：已清除本聊天在本地缓存的解密媒体。" },
+  "warnExportMediaWipeFailed": { "message": "未能清除本地缓存的解密媒体。请点击“清除缓存”重试，或清除浏览器的网站数据。" },
+  "notifyHistoryMediaKept": { "message": "已加载的媒体会暂存在本机，导出后或 24 小时后自动清除。" },
   "notifyRangeCoverage": {
     "message": "所选范围为 $START$ 至 $END$；实际消息覆盖 $FIRST$ 至 $LAST$。没有消息的日期不会出现在归档中。",
     "placeholders": {

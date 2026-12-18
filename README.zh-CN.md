@@ -142,7 +142,7 @@ document.querySelectorAll('[data-testid="msg-container"]')
 - 对话缓存以明文形式保存在浏览器本地存储中；如果多人共用同一台电脑/同一个浏览器账号，请注意不同客户对话之间可能互相可见
 - **本地落盘范围**（均为明文、未加密）：
   - 聊天文本消息缓存于 Chrome `storage.local`（每个聊天约 2MB、总量 8MB 预算），可通过悬浮按钮的"清除缓存"删除；
-  - 导出所需的解密图片/视频会写入 `web.whatsapp.com` 源的 IndexedDB 数据库 `whatsapp-ai-export-media`（预算 256MB）。IndexedDB 与页面同源，页面脚本世界理论上可以读取这批数据；插件会在**每次导出结束后自动清空对应聊天的媒体记录**，不在本地长期驻留；
+  - 导出所需的解密图片/视频会写入 `web.whatsapp.com` 源的 IndexedDB 数据库 `whatsapp-ai-export-media`（预算 256MB）。IndexedDB 与页面同源，页面脚本世界理论上可以读取这批数据；插件会在**每次导出结束后自动清空对应聊天的媒体记录**，清理失败时会明确提示。“加载全部历史”也会写入这批媒体供后续导出使用，超过 24 小时未导出的记录会在 WhatsApp Web 打开时自动清除；
   - 极端情况（导出过程中浏览器崩溃、数据库升级被阻塞）可能残留少量媒体记录，可通过浏览器"清除浏览数据 → Cookie 及其他网站数据"彻底删除。
 - 插件仅在 `web.whatsapp.com` 域名下生效
 
@@ -157,6 +157,7 @@ whatsapp-web-ai/
 ├── scripts/               # 构建、打包和媒体/提取测试脚本
 ├── src/cache-policy.mjs   # 纯函数缓存配额与淘汰策略
 ├── src/media-policy.mjs   # 附件类型、清晰度与文件名策略
+├── src/message-policy.mjs # 时间解析、日期推断与消息排序
 ├── styles.css             # 界面样式
 ├── popup.html             # 插件弹出窗口界面
 ├── popup.js               # 弹出窗口逻辑

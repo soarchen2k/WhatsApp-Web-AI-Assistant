@@ -11,6 +11,16 @@ import {
   planMediaEvictions
 } from './src/cache-policy.mjs';
 import { chooseBestAttachmentRenditions, inferAttachmentKind, safeAttachmentFilename } from './src/media-policy.mjs';
+import {
+  DATE_CONFIDENCE,
+  getLastClock,
+  inferMissingDates,
+  isClockLabel,
+  mergeKeyOrder,
+  parseClock,
+  replaceTimestampDate,
+  sortByTime
+} from './src/message-policy.mjs';
 
 // Content script that runs on WhatsApp Web
 // Prevent multiple injections
@@ -42,6 +52,8 @@ const MEDIA_METADATA_STORE_NAME = 'asset-metadata';
 // this bounded in-document budget; conversation text is never truncated.
 const WORD_MEDIA_BUDGET_BYTES = 32 * 1024 * 1024;
 const WORD_IMAGE_MAX_DIMENSION = 1280;
+const MEDIA_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const MEDIA_PURGE_INTERVAL_MS = 60 * 60 * 1000;
 
 class WhatsAppAI {
   constructor() {
@@ -163,6 +175,9 @@ class WhatsAppAI {
         this.showCacheStorageWarning('warnCacheStorageFailed');
       }
     }
+
+    void this.purgeExpiredPersistentMedia();
+    setInterval(() => this.purgeExpiredPersistentMedia(), MEDIA_PURGE_INTERVAL_MS);
 
     // Initialize chat tracking before scanning the conversation. This prevents a
     // late cache load from replacing messages that were just scanned.
@@ -1029,10 +1044,45 @@ class WhatsAppAI {
     }
   }
 
-  async clearPersistentMediaForChat(chatId = this.chatId) {
+  async deletePersistentMedia(database, keys) {
+    if (keys.length === 0) return;
+    await new Promise((resolve, reject) => {
+      const transaction = database.transaction([MEDIA_STORE_NAME, MEDIA_METADATA_STORE_NAME], 'readwrite');
+      const store = transaction.objectStore(MEDIA_STORE_NAME);
+      const metadataStore = transaction.objectStore(MEDIA_METADATA_STORE_NAME);
+      keys.forEach(key => {
+        store.delete(key);
+        metadataStore.delete(key);
+      });
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error || new Error('Media cache cleanup aborted'));
+    });
+  }
+
+  // Loading history caches media so that a later export can use it, and a
+  // crash can leave records behind. Neither may stay on disk indefinitely.
+  async purgeExpiredPersistentMedia(maxAgeMs = MEDIA_CACHE_MAX_AGE_MS) {
     try {
       const database = await this.openMediaDatabase();
       if (!database) return;
+      const oldestAllowed = Date.now() - maxAgeMs;
+      const expired = (await this.getPersistentMediaMetadata(database))
+        .filter(record => (record.updatedAt || 0) < oldestAllowed)
+        .map(record => record.key);
+      await this.deletePersistentMedia(database, expired);
+    } catch (error) {
+      console.warn('Unable to remove expired media:', error);
+    }
+  }
+
+  // Resolves to false when the records could not be removed, so that callers
+  // never report a cleanup that did not happen.
+  async clearPersistentMediaForChat(chatId = this.chatId) {
+    if (typeof indexedDB === 'undefined') return true;
+    try {
+      const database = await this.openMediaDatabase();
+      if (!database) return false;
       const keys = await new Promise((resolve, reject) => {
         const request = database.transaction(MEDIA_STORE_NAME, 'readonly')
           .objectStore(MEDIA_STORE_NAME)
@@ -1041,21 +1091,11 @@ class WhatsAppAI {
         request.onsuccess = () => resolve(request.result || []);
         request.onerror = () => reject(request.error);
       });
-      if (keys.length === 0) return;
-      await new Promise((resolve, reject) => {
-        const transaction = database.transaction([MEDIA_STORE_NAME, MEDIA_METADATA_STORE_NAME], 'readwrite');
-        const store = transaction.objectStore(MEDIA_STORE_NAME);
-        const metadataStore = transaction.objectStore(MEDIA_METADATA_STORE_NAME);
-        keys.forEach(key => {
-          store.delete(key);
-          metadataStore.delete(key);
-        });
-        transaction.oncomplete = () => resolve();
-        transaction.onerror = () => reject(transaction.error);
-        transaction.onabort = () => reject(transaction.error || new Error('Media cache cleanup aborted'));
-      });
+      await this.deletePersistentMedia(database, keys);
+      return true;
     } catch (error) {
       console.warn('Unable to clear persistent media cache:', error);
+      return false;
     }
   }
 
@@ -1064,15 +1104,21 @@ class WhatsAppAI {
   // Wipe the exported chat's records as soon as an export finishes (success or
   // failure) so nothing lingers on disk between sessions. The next export
   // simply re-captures media from the live conversation.
-  async wipeExportMediaFootprint(chatId = this.chatId) {
+  async wipeExportMediaFootprint(chatIds = [this.chatId]) {
     try {
       this.videoBlobCache.clear();
       this.historyVideoCaptureAttempts.clear();
-      await this.clearPersistentMediaForChat(chatId);
+      const exportedChatIds = new Set(chatIds.filter(Boolean));
+      const results = await Promise.all(Array.from(exportedChatIds, chatId => this.clearPersistentMediaForChat(chatId)));
+      if (results.includes(false)) {
+        this.showNotification(t('warnExportMediaWipeFailed'), 'warning');
+        return;
+      }
       // Drop dangling references so the plaintext message cache does not keep
       // pointers to records that no longer exist.
       let stripped = false;
-      for (const message of this.messageCache.values()) {
+      const openChatMessages = exportedChatIds.has(this.chatId) ? this.messageCache.values() : [];
+      for (const message of openChatMessages) {
         if (message.albumManifest) {
           message.albumManifest = { expected: message.albumManifest.expected, observed: 0, captured: 0, complete: false, items: [] };
           stripped = true;
@@ -1086,6 +1132,7 @@ class WhatsAppAI {
       this.showNotification(t('notifyExportMediaWiped'), 'info');
     } catch (error) {
       console.warn('Post-export media cleanup failed:', error);
+      this.showNotification(t('warnExportMediaWipeFailed'), 'warning');
     }
   }
 
@@ -1132,11 +1179,17 @@ class WhatsAppAI {
         } : null
       }]);
       
-      const envelope = createBoundedMessageEnvelope(
-        dataToStore,
+      const createEnvelope = entries => createBoundedMessageEnvelope(
+        entries,
         MESSAGE_CACHE_SCHEMA_VERSION,
         MESSAGE_CACHE_MAX_BYTES_PER_CHAT
       );
+      let envelope = createEnvelope(dataToStore);
+      // Truncation removes entries from the front. Caches written by older
+      // versions can be out of order, so sort before dropping anything.
+      if (envelope.truncated) {
+        envelope = createEnvelope(sortByTime(dataToStore, ([, message]) => this.getRangeTimestamp(message.timestamp)));
+      }
 
       const allStored = await chrome.storage.local.get(null);
       const oldItemBytes = getSerializedByteLength(allStored[cacheKey]);
@@ -1420,6 +1473,7 @@ class WhatsAppAI {
     // same message's stable WhatsApp id. Collapse only those legacy copies
     // before sorting; two distinct stable ids are always kept.
     const allCachedMessages = this.deduplicateMessages(Array.from(this.messageCache.values()));
+    if (forExport) await this.resolveUncertainDates(allCachedMessages);
     
     if (allCachedMessages.length === 0) {
       console.log('No cached messages found, scanning current view...');
@@ -1439,7 +1493,7 @@ class WhatsAppAI {
     }
   }
 
-  sortMessages(messages) {
+  detectShortDateOrder(messages) {
     for (const message of messages) {
       const shortDate = String(message?.timestamp || '').match(/(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})/);
       if (!shortDate) continue;
@@ -1454,25 +1508,19 @@ class WhatsAppAI {
         break;
       }
     }
-    return [...messages].sort((a, b) => {
-      const timeA = this.parseTimestamp(a.timestamp);
-      const timeB = this.parseTimestamp(b.timestamp);
-      return timeA - timeB;
-    });
+  }
+
+  sortMessages(messages) {
+    this.detectShortDateOrder(messages);
+    return sortByTime([...messages], message => this.getRangeTimestamp(message.timestamp));
   }
 
   parseTimestamp(timestampStr) {
     try {
       const value = String(timestampStr || '').trim();
-      const timeMatch = value.match(/(\d{1,2}):(\d{2})(?:\s*(:\s*\d{2}))?\s*(AM|PM|上午|下午)?/i);
-      if (!timeMatch) return Number.MAX_SAFE_INTEGER;
-
-      let hours = Number.parseInt(timeMatch[1], 10);
-      const minutes = Number.parseInt(timeMatch[2], 10);
-      const seconds = timeMatch[3] ? Number.parseInt(timeMatch[3].replace(':', ''), 10) : 0;
-      const meridiem = (timeMatch[4] || '').toLowerCase();
-      if ((meridiem === 'pm' || meridiem === '下午') && hours < 12) hours += 12;
-      if ((meridiem === 'am' || meridiem === '上午') && hours === 12) hours = 0;
+      const clock = parseClock(value);
+      if (!clock) return Number.MAX_SAFE_INTEGER;
+      const { hours, minutes, seconds } = clock;
 
       let year;
       let month;
@@ -1579,9 +1627,10 @@ class WhatsAppAI {
   }
 
   scanVisibleMessages() {
-    const messages = [];
-    let lastKnownDate = '';
-    let lastKnownSender = '';
+    const scanned = [];
+    let incomingRunSender = '';
+    let lastIncomingSender = '';
+    let lastOutgoingSender = '';
 
     // The pre-plain-text node exists for ordinary text messages, but WhatsApp
     // can omit it from photo/video-only bubbles. Scan message *bubbles* first
@@ -1604,24 +1653,29 @@ class WhatsAppAI {
         const preText = preTextElement?.getAttribute('data-pre-plain-text') || '';
         const preTextMatch = preText.match(/\[([^\]]+)\]\s*(.+?):\s*$/);
         const isOutgoing = this.isOutgoingMessageElement(element);
-        let timestampStr = preTextMatch?.[1] || this.extractTimestamp(element);
+        // Every scanned bubble helps date its neighbours, even if it is skipped below.
+        const entry = { timestamp: preTextMatch?.[1] || this.extractTimestamp(element), message: null };
+        scanned.push(entry);
         let sender = preTextMatch?.[2] || this.extractSender(element, !isOutgoing);
 
-        const messageDate = this.getDatePart(timestampStr);
-        if (messageDate) {
-          lastKnownDate = messageDate;
-        } else if (lastKnownDate && /^\d{1,2}:\d{2}/.test(timestampStr)) {
-          // Media-only bubbles sometimes expose only "13:27". In WhatsApp's
-          // DOM they remain in chronological order, so inherit the date from
-          // the preceding fully-labelled message on the same day.
-          timestampStr = `${timestampStr}, ${lastKnownDate}`;
+        if (isOutgoing) {
+          incomingRunSender = '';
+          if (preTextMatch) lastOutgoingSender = sender;
+          else sender = lastOutgoingSender || sender;
+        } else {
+          if (sender === 'Contact') {
+            const phone = (element.textContent || '').match(/\+\d[\d\s()\-]{6,}\d/);
+            // Groups label the first bubble of each run, so an unlabelled bubble
+            // belongs to the incoming bubble directly above it. After one of the
+            // user's own messages, only a one-to-one chat has a single candidate.
+            sender = phone?.[0]?.replace(/\s+/g, ' ').trim() || incomingRunSender ||
+              (this.isDirectChatMessage(element) ? lastIncomingSender : '') || sender;
+          }
+          if (sender !== 'Contact') {
+            incomingRunSender = sender;
+            lastIncomingSender = sender;
+          }
         }
-
-        if (sender === 'Contact') {
-          const phone = (element.textContent || '').match(/\+\d[\d\s()\-]{6,}\d/);
-          sender = phone?.[0]?.replace(/\s+/g, ' ').trim() || lastKnownSender || sender;
-        }
-        if (sender && sender !== 'Contact') lastKnownSender = sender;
 
         // Extract text and media independently. A video or image message may
         // have no caption, but it still needs an entry in the export.
@@ -1633,10 +1687,10 @@ class WhatsAppAI {
         if (!messageText?.trim() && media.length === 0 && !mediaHint) return;
 
         // Create message object
-        const message = {
+        entry.message = {
           id: index,
           text: messageText?.trim() || '',
-          timestamp: timestampStr,
+          timestamp: entry.timestamp,
           sender: sender,
           type: isOutgoing ? 'outgoing' : 'incoming',
           chatId: this.chatId,
@@ -1647,13 +1701,48 @@ class WhatsAppAI {
           messageId: this.getStableMessageId(element),
           element: element
         };
-
-        messages.push(message);
       } catch (error) {
         console.error('Error processing message element:', error);
       }
     });
 
+    this.detectShortDateOrder(scanned);
+    inferMissingDates(scanned, {
+      getDatePart: timestamp => this.getDatePart(timestamp),
+      parse: timestamp => this.getRangeTimestamp(timestamp)
+    });
+    return scanned.filter(entry => entry.message).map(({ message, timestamp, dateConfidence }) =>
+      Object.assign(message, { timestamp, dateConfidence }));
+  }
+
+  isDirectChatMessage(element) {
+    const identifiers = this.getStableMessageId(element) + ' ' + String(this.chatId || '');
+    return !/@(?:g\.us|broadcast|newsletter)/.test(identifiers) && /@(?:c\.us|lid|s\.whatsapp\.net)/.test(identifiers);
+  }
+
+  getDateConfidence(message) {
+    if (!this.getDatePart(message?.timestamp)) return DATE_CONFIDENCE.none;
+    if (Number.isInteger(message.dateConfidence)) return message.dateConfidence;
+    return message.preText ? DATE_CONFIDENCE.exact : DATE_CONFIDENCE.likely;
+  }
+
+  // WhatsApp's own record has the exact time of a message whose bubble did not
+  // settle its date. These lookups are optional and must not stall an export.
+  async resolveUncertainDates(messages, timeoutMs = 15000) {
+    const uncertain = messages.filter(message => this.getDateConfidence(message) <= DATE_CONFIDENCE.guess);
+    const deadline = Date.now() + timeoutMs;
+    for (const message of uncertain) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const record = await this.settleWithin(this.getWhatsAppMessageRecord(message).catch(() => null), remaining, null);
+      const seconds = Number(record?.t);
+      if (!seconds) continue;
+      const date = new Date(seconds * 1000);
+      const clock = getLastClock(message.timestamp) ||
+        String(date.getHours()).padStart(2, '0') + ':' + String(date.getMinutes()).padStart(2, '0');
+      message.timestamp = replaceTimestampDate(clock, date);
+      message.dateConfidence = DATE_CONFIDENCE.exact;
+    }
     return messages;
   }
 
@@ -1668,10 +1757,40 @@ class WhatsAppAI {
     return '';
   }
 
+  isEmojiNode(node) {
+    return node.matches('img.emoji, img[data-plain-text], [data-emoji], [data-testid*="emoji" i]');
+  }
+
+  // WhatsApp renders emoji as images, so textContent alone would drop them.
+  getNodeText(node) {
+    let text = '';
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) {
+        text += child.nodeValue;
+      } else if (child.nodeType === 1) {
+        const tag = child.tagName.toLowerCase();
+        if (tag === 'br') text += '\n';
+        else if (tag === 'img') text += child.getAttribute('data-plain-text') || (this.isEmojiNode(child) ? child.getAttribute('alt') : '') || '';
+        // The invisible spacer that reserves room for the clock is not content.
+        else if (!child.matches('[data-testid="msg-meta"], [data-testid="msg-time"]') &&
+                 !(child.getAttribute('aria-hidden') === 'true' && isClockLabel(child.textContent))) text += this.getNodeText(child);
+      }
+    }
+    return text;
+  }
+
+  // Body text is never filtered by its wording: "Meet at 10:30", "I AM here"
+  // and "video" are all valid messages. Only labels outside the body are.
+  isBubbleChrome(text, element) {
+    if (element.closest('[data-testid="msg-meta"], [data-testid="msg-time"]') || this.isSystemMessage(text, element)) return true;
+    if (element.closest('.selectable-text, [data-testid="conversation-text"], [data-testid="msg-text"]')) return false;
+    return isClockLabel(text) || this.isUiChromeText(text);
+  }
+
   getMediaHint(element) {
     const quoted = this.findQuotedMessageContainer(element);
     const inQuote = node => Boolean(quoted && (node === quoted || quoted.contains(node)));
-    const has = selector => Array.from(element.querySelectorAll(selector)).some(node => !inQuote(node));
+    const has = selector => Array.from(element.querySelectorAll(selector)).some(node => !inQuote(node) && !this.isEmojiNode(node));
     if (has('[data-testid="video-content"], [data-testid="media-play"], [data-testid="msg-video"], video')) {
       return 'video';
     }
@@ -1868,7 +1987,7 @@ class WhatsAppAI {
     });
 
     element.querySelectorAll('[style*="background-image"]').forEach(backgroundNode => {
-      if (insideAttachmentCard(backgroundNode)) return;
+      if (insideAttachmentCard(backgroundNode) || this.isEmojiNode(backgroundNode)) return;
       const backgroundImage = backgroundNode.style.backgroundImage || getComputedStyle(backgroundNode).backgroundImage;
       for (const match of backgroundImage.matchAll(/url\(\s*(["']?)(.*?)\1\s*\)/g)) {
         const source = match[2]?.trim();
@@ -2064,14 +2183,28 @@ class WhatsAppAI {
     return Boolean(firstKey.media && secondKey.media && firstKey.media === secondKey.media);
   }
 
+  // The rendered text is current, so an edit replaces the cached text. A long
+  // message collapsed behind "Read more" must not shorten a complete copy.
+  chooseLiveText(cachedText, liveText) {
+    const cached = String(cachedText || '');
+    const live = String(liveText || '');
+    if (!live) return cached;
+    const visiblePart = live.replace(/\s*(?:…|\.{3})\s*$/, '');
+    return visiblePart.length > 500 && cached.length > live.length && cached.startsWith(visiblePart) ? cached : live;
+  }
+
   mergeMessageRecords(target, source) {
-    target.text = target.text || source.text || '';
-    const targetHasDate = Boolean(this.getDatePart(target.timestamp));
-    const sourceHasDate = Boolean(this.getDatePart(source.timestamp));
-    if (source.timestamp && (sourceHasDate || !targetHasDate)) {
+    const live = source.element instanceof Element;
+    target.text = live ? this.chooseLiveText(target.text, source.text) : target.text || source.text || '';
+    if (live && source.type) target.type = source.type;
+    const sourceConfidence = this.getDateConfidence(source);
+    if (source.timestamp && sourceConfidence >= this.getDateConfidence(target)) {
       target.timestamp = source.timestamp;
+      target.dateConfidence = sourceConfidence;
     }
-    if (source.sender && (!target.sender || target.sender === 'Contact')) {
+    // A real name beats "You", which beats the generic "Contact".
+    const senderRank = sender => !sender ? 0 : sender === 'Contact' ? 1 : sender === 'You' ? 2 : 3;
+    if (senderRank(source.sender) > senderRank(target.sender) || (live && source.preText && senderRank(source.sender) === 3)) {
       target.sender = source.sender;
     }
     target.preText = target.preText || source.preText || '';
@@ -2132,10 +2265,11 @@ class WhatsAppAI {
     for (const selector of textSelectors) {
       const textElements = element.querySelectorAll(selector);
       if (textElements.length > 0) {
-        textElements.forEach(el => {
+        const outermost = Array.from(textElements).filter((el, _, all) => !all.some(other => other !== el && other.contains(el)));
+        outermost.forEach(el => {
           if (excludeQuoted && this.findQuotedMessageContainer(element)?.contains(el)) return;
-          const text = el.textContent?.trim();
-          if (text && !this.isTimestamp(text) && !this.isSystemMessage(text, el) && !this.isUiChromeText(text)) {
+          const text = this.getNodeText(el).trim();
+          if (text && !this.isBubbleChrome(text, el)) {
             fullText += text + ' ';
           }
         });
@@ -2153,24 +2287,11 @@ class WhatsAppAI {
   }
 
   isOutgoingMessageElement(element) {
-    // Check if the message is outgoing by looking at parent containers
-    // The element with data-pre-plain-text is nested inside the message container
-    
-    // First check if the element itself has the class
-    if (element.classList.contains('message-out')) {
-      return true;
-    }
-    
-    // Then check all parent elements up the tree
-    let currentElement = element;
-    while (currentElement && currentElement !== document.body) {
-      if (currentElement.classList && currentElement.classList.contains('message-out')) {
-        return true;
-      }
-      currentElement = currentElement.parentElement;
-    }
-    
-    return false;
+    // The scanned root can be the bubble itself, a node inside it, or the
+    // [data-id] row around it, so look in both directions.
+    const bubble = element.closest('.message-in, .message-out') || element.querySelector('.message-in, .message-out');
+    if (bubble) return bubble.classList.contains('message-out');
+    return /^true_/.test(this.getStableMessageId(element));
   }
 
   isSystemMessage(_text, element) {
@@ -2216,6 +2337,8 @@ class WhatsAppAI {
     const visibleMessages = this.scanVisibleMessages();
     let newMessagesCount = 0;
     let cacheChanged = false;
+    const visibleKeys = [];
+    const unplacedKeys = new Set();
 
     visibleMessages.forEach(message => {
       const messageId = this.createMessageId(message);
@@ -2235,6 +2358,8 @@ class WhatsAppAI {
 
       if (!cachedMessage) {
         this.messageCache.set(messageId, message);
+        visibleKeys.push(messageId);
+        unplacedKeys.add(messageId);
         newMessagesCount++;
         cacheChanged = true;
       } else {
@@ -2245,10 +2370,14 @@ class WhatsAppAI {
         if (existingKey !== messageId && message.messageId) {
           this.messageCache.delete(existingKey);
           this.messageCache.set(messageId, cachedMessage);
+          unplacedKeys.add(messageId);
+          existingKey = messageId;
         }
+        visibleKeys.push(existingKey);
         cacheChanged = true;
       }
     });
+    if (unplacedKeys.size > 0) this.placeCachedMessages(visibleKeys, unplacedKeys);
 
     if (cacheChanged) {
       console.log(`Added ${newMessagesCount} new messages to cache. Total: ${this.messageCache.size}`);
@@ -2258,6 +2387,19 @@ class WhatsAppAI {
       this.updateCacheIndicator(); // Update the UI indicator
     }
     return { added: newMessagesCount, total: this.messageCache.size };
+  }
+
+  placeCachedMessages(visibleKeys, unplacedKeys) {
+    const messages = new Map(this.messageCache);
+    const placedKeys = Array.from(messages.keys()).filter(key => !unplacedKeys.has(key));
+    const timeOf = key => this.getRangeTimestamp(messages.get(key)?.timestamp);
+    const order = mergeKeyOrder(placedKeys, visibleKeys, (keys, pending) => {
+      const firstTime = pending.map(timeOf).find(time => time !== null) ?? null;
+      const index = firstTime === null ? -1 : keys.findIndex(key => (timeOf(key) ?? -Infinity) > firstTime);
+      return index < 0 ? keys.length : index;
+    });
+    this.messageCache.clear();
+    order.forEach(key => this.messageCache.set(key, messages.get(key)));
   }
 
   scheduleCacheSave(delay = 500) {
@@ -2327,7 +2469,7 @@ class WhatsAppAI {
         // Capture while each bubble is still rendered. Waiting until scrolling
         // finishes loses the hidden album members and no-href document controls.
         const result = await this.collectMediaAssets([message], {
-          includeVideos: sync.exportFormat !== 'word', includeOther: sync.exportFormat !== 'word'
+          includeVideos: sync.exportFormat !== 'docx', includeOther: sync.exportFormat !== 'docx'
         });
         sync.imageCaptured = (sync.imageCaptured || 0) + result.assets.filter(asset => asset.kind === 'image').length;
         sync.videoCaptured = (sync.videoCaptured || 0) + result.assets.filter(asset => asset.kind === 'video').length;
@@ -2771,9 +2913,8 @@ class WhatsAppAI {
       const elements = container.querySelectorAll(selector);
       elements.forEach(el => {
         if (excludeQuoted && this.findQuotedMessageContainer(container)?.contains(el)) return;
-        const elementText = el.textContent?.trim();
-        if (elementText && !text.includes(elementText) && !this.isTimestamp(elementText) &&
-            !this.isSystemMessage(elementText, el) && !this.isUiChromeText(elementText)) {
+        const elementText = this.getNodeText(el).trim();
+        if (elementText && !text.includes(elementText) && !this.isBubbleChrome(elementText, el)) {
           text += elementText + ' ';
         }
       });
@@ -2827,9 +2968,8 @@ class WhatsAppAI {
     // duration and the message time in one string (e.g. "0:0311:31"). The
     // final clock value is WhatsApp's message timestamp; earlier values are
     // media durations and must not affect chronological sorting.
-    const times = Array.from(source.matchAll(/\d{1,2}:\d{2}(?::\d{2})?/g));
-    if (times.length === 0) return '';
-    const time = times.at(-1)[0];
+    const time = getLastClock(source);
+    if (!time) return '';
     const date = this.getDatePart(source);
     return date ? `${time}, ${date}` : time;
   }
@@ -2841,11 +2981,13 @@ class WhatsAppAI {
     const senderSelectors = [
       '[data-testid="msg-meta-sender"]',
       '.copyable-text[data-pre-plain-text]',
-      '[data-testid="contact-name"]'
+      '[data-testid="contact-name"]',
+      '[data-testid="author"]'
     ];
+    const quoted = this.findQuotedMessageContainer(container);
 
     for (const selector of senderSelectors) {
-      const senderElement = container.querySelector(selector);
+      const senderElement = Array.from(container.querySelectorAll(selector)).find(node => !quoted?.contains(node));
       if (senderElement) {
         const preText = senderElement.getAttribute('data-pre-plain-text');
         if (preText) {
@@ -2854,21 +2996,13 @@ class WhatsAppAI {
         }
         
         const senderText = senderElement.textContent?.trim();
-        if (senderText && !this.isTimestamp(senderText)) {
+        if (senderText && !isClockLabel(senderText)) {
           return senderText;
         }
       }
     }
 
     return 'Contact';
-  }
-
-  isTimestamp(text) {
-    // Check if text looks like a timestamp
-    return /^\d{1,2}:\d{2}/.test(text) || 
-           /\d{1,2}:\d{2}/.test(text) ||
-           text.includes('AM') || 
-           text.includes('PM');
   }
 
   sleep(ms) {
@@ -2888,6 +3022,9 @@ class WhatsAppAI {
 
       if (result.status === 'complete') {
         this.showNotification(t('notifyLoadedHistoryDone', [String(result.count)]), 'success');
+        if (result.imageCaptured > 0 || result.videoCaptured > 0) {
+          this.showNotification(t('notifyHistoryMediaKept'), 'info');
+        }
         if (result.videoCaptured > 0 || result.videoUnavailable > 0) {
           this.showNotification(t('notifyHistoryVideoCapture', [
             String(result.videoCaptured),
@@ -2913,10 +3050,11 @@ class WhatsAppAI {
       this.videoBlobCache.clear();
       this.historyVideoCaptureAttempts.clear();
       const cacheKey = this.getCacheKey();
-      await Promise.all([
+      const [, mediaCleared] = await Promise.all([
         chrome.storage.local.remove([cacheKey]),
         this.clearPersistentMediaForChat(this.chatId)
       ]);
+      if (!mediaCleared) throw new Error('Cached media could not be removed');
       this.updateCacheIndicator(); // Update UI
       this.showNotification(t('notifyCacheCleared'), 'success');
     } catch (error) {
@@ -2960,10 +3098,15 @@ class WhatsAppAI {
     let selection = null;
     let mediaExportSummary = null;
     let exportMessages = [];
+    let exportChatId = this.chatId;
     try {
       selection = await this.showExportFormatDialog();
       if (!selection) return;
       exportStarted = true;
+      // The user can open another chat while media is being collected. Keep the
+      // identity of the exported chat for the file name and the cleanup.
+      exportChatId = this.chatId;
+      const title = this.getConversationTitle();
 
       if (selection.range) {
         const activeSync = this.historySync?.active ? this.historySync.promise : null;
@@ -3004,9 +3147,9 @@ class WhatsAppAI {
       }
 
       if (selection.format === 'html') {
-        mediaExportSummary = await this.exportHtmlArchive(messages, selection.range);
+        mediaExportSummary = await this.exportHtmlArchive(messages, selection.range, title);
       } else {
-        await this.exportWordDocument(messages, selection.range);
+        await this.exportWordDocument(messages, selection.range, title);
       }
 
       this.clearExportProgress();
@@ -3030,7 +3173,9 @@ class WhatsAppAI {
       // Whether the export succeeded or failed, the decrypted media persisted
       // for it must not stay on disk. A cancelled dialog skips this on purpose:
       // nothing was exported, so the warm media cache stays useful.
-      if (exportStarted) await this.wipeExportMediaFootprint();
+      if (exportStarted) {
+        await this.wipeExportMediaFootprint([exportChatId, ...exportMessages.map(message => message.chatId)]);
+      }
     }
   }
 
@@ -3134,6 +3279,12 @@ class WhatsAppAI {
         error.hidden = true;
         error.textContent = '';
 
+        // The end date is prefilled with today, so on its own it does not mean
+        // that the user asked for a range.
+        if (!startDate && endDate === todayDate) {
+          close({ format, range: null });
+          return;
+        }
         if (Boolean(startDate) !== Boolean(endDate)) {
           error.textContent = t('exportDateRangeRequired');
           error.hidden = false;
@@ -3159,8 +3310,11 @@ class WhatsAppAI {
     });
   }
 
-  getExportFilePrefix(range = null) {
-    const title = document.querySelector('[data-testid="conversation-info-header-chat-title"]')?.textContent?.trim() || 'conversation';
+  getConversationTitle() {
+    return document.querySelector('[data-testid="conversation-info-header-chat-title"]')?.textContent?.trim() || '';
+  }
+
+  getExportFilePrefix(range = null, title = this.getConversationTitle()) {
     const safeTitle = title.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').slice(0, 80) || 'conversation';
     const date = new Date().toISOString().replace(/[:.]/g, '-');
     const rangePart = range ? '-' + range.startDate + '-to-' + range.endDate : '';
@@ -3418,7 +3572,7 @@ class WhatsAppAI {
         if (!ownedPreview && !diagnostics.menuAttempted && attempt >= 16) {
           diagnostics.menuAttempted = true;
           diagnostics.stage = 'message-menu';
-          await this.triggerAttachmentDownloadFromMenu(message);
+          await this.triggerAttachmentDownloadFromMenu(root);
         }
         // Opening the preview/download populates WhatsApp's decrypted cache.
         // Poll it so a large PDF does not sit through the full bridge timeout.
@@ -3455,6 +3609,9 @@ class WhatsAppAI {
   async triggerAttachmentDownloadFromMenu(messageElement) {
     if (!(messageElement instanceof Element) || !document.contains(messageElement)) return false;
     await this.revealMessageActions(messageElement);
+    // Page banners and other controls can also say "Download". Only an item
+    // that appears after opening this message's menu belongs to it.
+    const existingItems = new Set(this.findDownloadMenuItems(messageElement));
     let menuButton = this.findMessageActionButton(messageElement, [
       '[data-testid="down-context"]', '[data-icon="down-context"]', '[data-testid="msg-menu"]',
       '[data-icon="chevron-down"]', '[aria-label*="menu" i]', '[aria-label*="选项"]'
@@ -3470,15 +3627,17 @@ class WhatsAppAI {
     }
     for (let attempt = 0; attempt < 20; attempt++) {
       await this.sleep(100);
-      const downloadItem = this.findDownloadMenuItem(messageElement);
+      const downloadItem = this.findDownloadMenuItems(messageElement).find(item => !existingItems.has(item));
       if (downloadItem) {
         downloadItem.click();
         return true;
       }
     }
-    try {
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    } catch (_) { /* ignore */ }
+    // Send Escape to the open menu only. Without a menu, WhatsApp treats Escape
+    // as a request to close the whole conversation.
+    const openMenu = Array.from(document.querySelectorAll('[role="menu"], [role="menuitem"]'))
+      .find(node => this.isVisibleElement(node));
+    openMenu?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     return false;
   }
 
@@ -3521,13 +3680,19 @@ class WhatsAppAI {
   }
 
   findDownloadMenuItem(messageElement) {
+    return this.findDownloadMenuItems(messageElement)[0] || null;
+  }
+
+  findDownloadMenuItems(messageElement) {
     const downloadPattern = /download|save as|enregistrer|télécharger|descargar|guardar|baixar|salvar|herunterladen|speichern|scarica|salva|下载|另存为|保存|儲存/i;
     const candidates = Array.from(document.querySelectorAll(
       '[role="menuitem"], [role="button"], button, [data-testid*="download" i], [data-icon*="download" i], [title*="download" i], [title*="télécharger" i], [aria-label*="download" i]'
     ));
 
-    return candidates.find(candidate => {
+    return candidates.filter(candidate => {
       if (messageElement.contains(candidate) || !this.isVisibleElement(candidate)) return false;
+      // Never press another bubble's download button or this extension's own UI.
+      if (candidate.closest('.message-in, .message-out, #whatsapp-ai-fab, .ai-modal, #ai-settings-modal')) return false;
       const icon = candidate.matches('[data-icon]')
         ? candidate.getAttribute('data-icon')
         : candidate.querySelector('[data-icon]')?.getAttribute('data-icon');
@@ -3538,7 +3703,7 @@ class WhatsAppAI {
         candidate.getAttribute('data-testid')
       ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
       return /download/i.test(icon || '') || downloadPattern.test(label);
-    }) || null;
+    });
   }
 
   async triggerVideoDownload(messageElement, viewerToolbar = null) {
@@ -4214,8 +4379,8 @@ class WhatsAppAI {
     })[character]);
   }
 
-  createConversationHtml(messages, mediaByMessage, range = null, { unavailableImagesByMessage = new Map(), albumStatusByMessage = new Map() } = {}) {
-    const title = document.querySelector('[data-testid="conversation-info-header-chat-title"]')?.textContent?.trim() || 'WhatsApp Conversation';
+  createConversationHtml(messages, mediaByMessage, range = null, { unavailableImagesByMessage = new Map(), albumStatusByMessage = new Map(), title: chatTitle = this.getConversationTitle() } = {}) {
+    const title = chatTitle || 'WhatsApp Conversation';
     const coverage = this.getMessageCoverage(messages);
     const rangeSummary = range
       ? '<section class="export-range-summary"><div><strong>' + this.escapeHtml(t('exportSelectedRange')) +
@@ -4349,13 +4514,13 @@ class WhatsAppAI {
 </html>`;
   }
 
-  async exportHtmlArchive(messages, range = null) {
+  async exportHtmlArchive(messages, range = null, title = this.getConversationTitle()) {
     this.showNotification(t('notifyPreparingMedia'), 'info');
     const { assets, mediaByMessage, unavailableVideos, unavailableAttachments, unavailableImagesByMessage, albumStatusByMessage, incompleteAlbums } =
       await this.collectMediaAssets(messages, { includeVideos: true, includeOther: true });
     const zip = new JSZip();
 
-    const html = this.createConversationHtml(messages, mediaByMessage, range, { unavailableImagesByMessage, albumStatusByMessage });
+    const html = this.createConversationHtml(messages, mediaByMessage, range, { unavailableImagesByMessage, albumStatusByMessage, title });
     zip.file('index.html', html);
     zip.file('export-info.json', JSON.stringify({
       schemaVersion: 2, extensionVersion: typeof chrome !== 'undefined' ? chrome.runtime?.getManifest?.().version || '' : '',
@@ -4376,7 +4541,7 @@ class WhatsAppAI {
     assets.forEach(asset => zip.file('media/' + asset.filename, asset.blob));
 
     const archive = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
-    this.downloadBlob(archive, this.getExportFilePrefix(range) + '.zip');
+    this.downloadBlob(archive, this.getExportFilePrefix(range, title) + '.zip');
     return { unavailableVideos, unavailableAttachments, incompleteAlbums };
   }
 
@@ -4541,9 +4706,9 @@ class WhatsAppAI {
     };
   }
 
-  async exportWordDocument(messages, range = null) {
+  async exportWordDocument(messages, range = null, chatTitle = this.getConversationTitle()) {
     this.showExportProgress(t('wordExportPreparing'));
-    const title = document.querySelector('[data-testid="conversation-info-header-chat-title"]')?.textContent?.trim() || 'WhatsApp Conversation';
+    const title = chatTitle || 'WhatsApp Conversation';
     const children = [
       new Paragraph({ text: this.sanitizeWordText(title), heading: HeadingLevel.HEADING_1 }),
       new Paragraph({ text: `${t('exportGeneratedOn')}: ${new Date().toLocaleString()}` })
@@ -4644,7 +4809,7 @@ class WhatsAppAI {
     if (!(file instanceof Blob) || file.size === 0) {
       throw new Error(t('wordExportEmptyError'));
     }
-    this.downloadBlob(file, this.getExportFilePrefix(range) + '.docx');
+    this.downloadBlob(file, this.getExportFilePrefix(range, chatTitle) + '.docx');
   }
 
   showInstructionsDialog() {

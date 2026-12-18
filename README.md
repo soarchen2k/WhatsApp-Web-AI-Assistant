@@ -141,7 +141,7 @@ document.querySelectorAll('[data-testid="msg-container"]')
 - The 50-message AI context, plus up to three recent images for Gemini, is sent only when you explicitly request an AI response
 - **What is written to disk (all plaintext, unencrypted)**:
   - Chat text is cached in Chrome `storage.local` (about 2 MB per chat, 8 MB total budget); it can be removed anytime via the floating button's "clear cache" action;
-  - Decrypted images/videos needed for exports are written to the `whatsapp-ai-export-media` IndexedDB database on the `web.whatsapp.com` origin (256 MB budget). IndexedDB is same-origin shared, so page-world scripts could in principle read it; the extension **automatically wipes the exported chat's media records as soon as each export finishes**, so nothing lingers locally;
+  - Decrypted images/videos needed for exports are written to the `whatsapp-ai-export-media` IndexedDB database on the `web.whatsapp.com` origin (256 MB budget). IndexedDB is same-origin shared, so page-world scripts could in principle read it; the extension **automatically wipes the exported chat's media records as soon as each export finishes** and tells you if that cleanup fails. Loading the full history also stores this media for a later export; records older than 24 hours are removed automatically while WhatsApp Web is open;
   - In rare cases (browser crash mid-export, blocked database upgrade) a few media records may remain; clearing the browser's "Cookies and other site data" removes them entirely.
 - No data is sent to servers other than the AI provider you select
 - Extension only works on `web.whatsapp.com` for security
@@ -157,6 +157,7 @@ whatsapp-web-ai/
 ├── scripts/               # Build, package, and media/extraction tests
 ├── src/cache-policy.mjs   # Pure cache quota and eviction policy
 ├── src/media-policy.mjs   # Attachment kind, rendition, and filename policy
+├── src/message-policy.mjs # Clock parsing, date inference, and message order
 ├── styles.css             # UI styling
 ├── popup.html             # Extension popup interface
 ├── popup.js               # Popup functionality
