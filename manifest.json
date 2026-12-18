@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "__MSG_extName__",
-  "version": "1.6.9",
-  "description": "__MSG_extDescription__",
+  "version": "1.7.6",
+  "description": "__MSG_extDescriptionExport__",
   "default_locale": "en",
   "permissions": [
     "activeTab",
@@ -19,6 +19,11 @@
       "js": ["media-hook.js"],
       "run_at": "document_start",
       "world": "MAIN"
+    },
+    {
+      "matches": ["https://web.whatsapp.com/*"],
+      "js": ["escape-guard.js"],
+      "run_at": "document_start"
     },
     {
       "matches": ["https://web.whatsapp.com/*"],

@@ -6,6 +6,7 @@ const projectRoot = path.resolve(__dirname, '..');
 const packageEntries = [
   'manifest.json',
   'media-hook.js',
+  'escape-guard.js',
   'popup.html',
   'popup.js',
   'help.html',

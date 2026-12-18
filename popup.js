@@ -17,7 +17,6 @@ document.addEventListener('DOMContentLoaded', function() {
     if (currentTab.url && currentTab.url.includes('web.whatsapp.com')) {
       openWhatsAppBtn.textContent = chrome.i18n.getMessage('btnWhatsAppActive');
       openWhatsAppBtn.style.background = '#28a745';
-      showStatus(chrome.i18n.getMessage('statusExtensionActive'), 'success');
     }
   });
 
@@ -28,16 +27,15 @@ document.addEventListener('DOMContentLoaded', function() {
       if (currentTab.url && currentTab.url.includes('web.whatsapp.com')) {
         // Already on WhatsApp Web, just refresh the content script
         chrome.tabs.reload(currentTab.id);
-        showStatus(chrome.i18n.getMessage('statusRefreshing'), 'success');
       } else {
         // Open WhatsApp Web
         chrome.tabs.create({ url: 'https://web.whatsapp.com' });
-        showStatus(chrome.i18n.getMessage('statusOpeningWhatsApp'), 'success');
       }
     });
   });
 
-  openSettingsBtn.addEventListener('click', function() {
+  // The button is hidden while AI replies are being reworked.
+  openSettingsBtn?.addEventListener('click', function() {
     // Check if we're on WhatsApp Web to open settings
     chrome.tabs.query({ active: true, currentWindow: true }, function(tabs) {
       const currentTab = tabs[0];

@@ -23,7 +23,7 @@ const { parseHTML } = require('linkedom');
     const context = vm.createContext({
       console: { log() {}, debug() {}, warn() {}, error: console.error },
       Blob, Element: window.Element, document, window, setTimeout, clearTimeout,
-      getComputedStyle: node => node.style,
+      getComputedStyle: node => node.style, requestAnimationFrame: run => run(),
       MouseEvent: window.Event, KeyboardEvent: window.Event, TextEncoder,
       indexedDB: {},
       chrome: { storage: { local: {
@@ -198,13 +198,59 @@ const { parseHTML } = require('linkedom');
     await new Promise(setImmediate);
     return result;
   };
-  test('export works with the default dates', async () => {
+  test('the default dates export today', async () => {
     const result = await choose(() => {});
+    const now = new Date();
     assert.strictEqual(result.format, 'html');
+    assert.strictEqual(result.range.startDate, result.range.endDate);
+    assert.strictEqual(result.range.startMs, new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime());
+  });
+  test('clearing the start date exports the whole cache', async () => {
+    const result = await choose(document => { document.querySelector('#export-start-date').value = ''; });
     assert.strictEqual(result.range, null);
   });
+  test('Escape closes the dialog and never reaches WhatsApp', async () => {
+    const { app, document, context } = harness();
+    const listeners = {};
+    context.window = { addEventListener(type, run, capture) { assert.strictEqual(capture, true); listeners[type] = run; } };
+    vm.runInContext(fs.readFileSync(require.resolve('../escape-guard.js'), 'utf8'), context);
+    const press = (type, key, repeat = false) => {
+      const event = { key, repeat, stopped: false, prevented: false, preventDefault() { this.prevented = true; }, stopImmediatePropagation() { this.stopped = true; } };
+      listeners[type]?.(event);
+      return event;
+    };
+    let result = 'open';
+    app.showExportFormatDialog().then(value => { result = value; });
+    assert.strictEqual(press('keydown', 'a').stopped, false);
+    assert.strictEqual(result, 'open');
+    assert(press('keydown', 'Escape').stopped);
+    await new Promise(setImmediate);
+    assert.strictEqual(result, null);
+    assert.strictEqual(document.querySelector('#export-format-modal'), null);
+    assert(press('keydown', 'Escape', true).stopped, 'holding the key must not reach WhatsApp');
+    assert(press('keyup', 'Escape').stopped, 'the key release belongs to the dialog too');
+    assert.strictEqual(press('keydown', 'Escape').stopped, false, 'WhatsApp gets Escape back afterwards');
+    assert.strictEqual(press('keyup', 'Escape').stopped, false);
+  });
+  test('export and sync need an open chat', () => {
+    const { app, document } = harness();
+    document.body.innerHTML = '<button id="export-conversation"></button><button id="load-full-history"></button><button id="clear-cache"></button>';
+    const disabled = () => [...document.querySelectorAll('button')].map(button => Boolean(button.disabled));
+    app.updateChatActions();
+    assertSame(disabled(), [true, true, false]);
+    app.historySync = { active: true };
+    app.updateChatActions();
+    assertSame(disabled(), [true, false, false]);
+    app.historySync = null;
+    document.body.insertAdjacentHTML('beforeend', '<div id="main"></div>');
+    app.updateChatActions();
+    assertSame(disabled(), [false, false, false]);
+  });
   test('an incomplete custom range is still rejected', async () => {
-    assert.strictEqual(await choose(document => { document.querySelector('#export-end-date').value = '2020-01-01'; }), 'open');
+    assert.strictEqual(await choose(document => {
+      document.querySelector('#export-start-date').value = '';
+      document.querySelector('#export-end-date').value = '2020-01-01';
+    }), 'open');
     const ranged = await choose(document => { document.querySelector('#export-start-date').value = '2020-01-01'; });
     assert.strictEqual(ranged.range.startDate, '2020-01-01');
   });
@@ -274,6 +320,71 @@ const { parseHTML } = require('linkedom');
     assert.strictEqual(await app.triggerAttachmentDownloadFromMenu(root), true);
     assertSame(clicked, ['menu', 'item']);
     assert(source.includes('triggerAttachmentDownloadFromMenu(root)'), 'the fallback needs the bubble element, not the message record');
+  });
+
+  const runExport = async ({ result = {}, messages = [{ messageId: '1', chatId: 'title:Test', timestamp: '10:43, ' + DAY, text: 'x' }], sync = { status: 'complete' } }) => {
+    const { app, document, notifications } = harness();
+    app.clearPersistentMediaForChat = async () => true;
+    const range = app.createExportDateRange('2026-08-21', '2026-08-21');
+    app.showExportFormatDialog = async () => ({ format: 'html', range });
+    app.loadAllMessages = async () => { app.showExportProgress('loading'); return sync; };
+    app.extractMessages = async () => messages;
+    app.exportHtmlArchive = async () => { app.showExportProgress('media'); return result; };
+    await app.exportConversation();
+    assert.strictEqual(app.exportProgressNotification, null, 'progress must close with the export');
+    assert(!document.querySelector('.ai-export-progress.show'));
+    return notifications;
+  };
+  test('every export outcome shows exactly one notification', async () => {
+    assertSame(await runExport({}), ['notifyExportSuccess']);
+    assertSame(await runExport({ result: { unavailableVideos: 1, unavailableAttachments: 2, incompleteAlbums: 1 } }), ['notifyExportSuccessresultMissingItems']);
+    assertSame(await runExport({ result: { incompleteAlbums: 1 } }), ['notifyExportSuccessresultIncompleteAlbums']);
+    assertSame(await runExport({ messages: [] }), ['errorNoMessagesInRange']);
+    assertSame(await runExport({ sync: { status: 'cancelled', reason: 'chat-change' } }), ['notifyRangeExportStopped']);
+  });
+
+  test('history sync closes its progress and reports once', async () => {
+    const { app, notifications } = harness();
+    app.loadAllMessages = async () => {
+      app.showExportProgress('attachment');
+      return { status: 'complete', count: 3, imageCaptured: 2, videoCaptured: 1, videoUnavailable: 1 };
+    };
+    await app.loadFullHistory();
+    assertSame(notifications, ['notifyLoadedHistoryDoneresultMissingItems']);
+    assert.strictEqual(app.exportProgressNotification, null);
+  });
+
+  test('simultaneous notifications share one stack', () => {
+    const { app, document } = harness();
+    delete app.showNotification;
+    app.showExportProgress('progress');
+    app.showNotification('one', 'warning');
+    app.showNotification('two');
+    assert.strictEqual(document.querySelectorAll('#ai-notification-stack').length, 1);
+    assert.strictEqual(document.querySelector('#ai-notification-stack').children.length, 3);
+  });
+
+  test('the package contains every script in the manifest', () => {
+    const manifest = JSON.parse(fs.readFileSync(require.resolve('../manifest.json'), 'utf8'));
+    const packaged = fs.readFileSync(require.resolve('./package.js'), 'utf8');
+    for (const file of manifest.content_scripts.flatMap(script => [...script.js, ...(script.css || [])])) {
+      assert(packaged.includes("'" + file.split('/')[0] + "'"), file);
+    }
+  });
+
+  test('every referenced message exists in both languages', () => {
+    const path = require('path');
+    const root = path.resolve(__dirname, '..');
+    const read = file => fs.readFileSync(path.join(root, file), 'utf8');
+    const locales = ['en', 'zh_CN'].map(locale => JSON.parse(read('_locales/' + locale + '/messages.json')));
+    assertSame(Object.keys(locales[0]).sort(), Object.keys(locales[1]).sort());
+    const keys = new Set(Object.values({
+      calls: [...source.matchAll(/\bt\('(\w+)'/g), ...read('popup.js').matchAll(/getMessage\('(\w+)'/g)],
+      markup: ['popup.html', 'help.html'].flatMap(file => [...read(file).matchAll(/data-i18n(?:-html)?="(\w+)"/g)]),
+      indirect: [...source.matchAll(/'((?:historySync|notify|warn|error|result)[A-Z]\w+)'/g)],
+      manifest: [...read('manifest.json').matchAll(/__MSG_(\w+)__/g)]
+    }).flat().map(match => match[1]));
+    assertSame([...keys].filter(key => !locales[0][key]), []);
   });
 
   let failed = 0;

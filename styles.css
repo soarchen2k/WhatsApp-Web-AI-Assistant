@@ -102,6 +102,14 @@
   background-color: #f8f9fa;
 }
 
+.ai-menu button:disabled,
+.ai-menu button:disabled:hover {
+  background: white;
+  color: #b0b5b9;
+  cursor: not-allowed;
+  filter: grayscale(1);
+}
+
 .ai-menu button.is-syncing {
   background: #fff3f3;
   color: #c43131;
@@ -147,13 +155,8 @@
   border-bottom: 1px solid #e8f0eb;
 }
 
-.export-format-kicker {
-  color: #128c4a;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.09em;
-  line-height: 1;
-  margin-bottom: 10px;
+#export-format-modal:focus {
+  outline: none;
 }
 
 #export-format-modal h3 {
@@ -200,11 +203,6 @@
   color: #26382e;
   font-size: 14px;
   font-weight: 700;
-}
-
-.export-date-range-heading span {
-  color: #7a8a80;
-  font-size: 11px;
 }
 
 .export-date-fields {
@@ -655,15 +653,23 @@ details[open] summary {
 }
 
 /* Notification Styles */
-.ai-notification {
+#ai-notification-stack {
   position: fixed;
   top: 20px;
   right: 20px;
+  z-index: 999998;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.ai-notification {
   padding: 12px 20px;
   border-radius: 8px;
   color: white;
   font-weight: 500;
-  z-index: 999998;
   transform: translateX(400px);
   opacity: 0;
   transition: all 0.3s ease;
@@ -682,6 +688,10 @@ details[open] summary {
 
 .ai-notification-error {
   background: #dc3545;
+}
+
+.ai-notification-warning {
+  background: #b45f06;
 }
 
 .ai-notification-info {

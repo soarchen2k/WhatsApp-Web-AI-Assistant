@@ -239,7 +239,7 @@ class WhatsAppAI {
     return `whatsapp_messages_v${MESSAGE_CACHE_SCHEMA_VERSION}_${encodeURIComponent(chatId)}`;
   }
 
-  showCacheStorageWarning(messageKey = 'warnCacheStorageLimit') {
+  showCacheStorageWarning(messageKey) {
     if (this.cacheStorageWarningsShown.has(messageKey)) return;
     this.cacheStorageWarningsShown.add(messageKey);
     console.warn(t(messageKey));
@@ -982,7 +982,7 @@ class WhatsAppAI {
   async persistMediaAsset(message, media, blob, { role = 'attachment', index = 0 } = {}) {
     if (!(blob instanceof Blob) || blob.size < (media?.kind === 'file' ? 1 : 128) || !message) return null;
     if (blob.size > MEDIA_CACHE_MAX_ASSET_BYTES) {
-      this.showCacheStorageWarning('warnMediaTooLarge');
+      console.warn('Media file is too large for the local cache:', blob.size);
       return null;
     }
     try {
@@ -1016,7 +1016,7 @@ class WhatsAppAI {
       const evictionKeys = mediaPlan.removeKeys;
       const projectedBytes = mediaPlan.projectedBytes;
       if (projectedBytes > MEDIA_CACHE_TOTAL_BUDGET_BYTES) {
-        this.showCacheStorageWarning('warnCacheStorageLimit');
+        console.warn('Media cache is full');
         return null;
       }
       await new Promise((resolve, reject) => {
@@ -1033,13 +1033,11 @@ class WhatsAppAI {
         transaction.onerror = () => reject(transaction.error);
         transaction.onabort = () => reject(transaction.error || new Error('Media cache transaction aborted'));
       });
-      if (evictionKeys.length > 0) this.showCacheStorageWarning('warnMediaCacheEvicted');
       this.attachPersistentMediaReference(message, record);
       this.scheduleCacheSave();
       return record;
     } catch (error) {
       console.warn('Unable to persist media attachment:', error);
-      this.showCacheStorageWarning('warnCacheStorageFailed');
       return null;
     }
   }
@@ -1129,7 +1127,6 @@ class WhatsAppAI {
         }
       }
       if (stripped) this.scheduleCacheSave();
-      this.showNotification(t('notifyExportMediaWiped'), 'info');
     } catch (error) {
       console.warn('Post-export media cleanup failed:', error);
       this.showNotification(t('warnExportMediaWipeFailed'), 'warning');
@@ -1288,6 +1285,7 @@ class WhatsAppAI {
     const checkForChatChange = () => {
       clearTimeout(this.chatSwitchTimer);
       this.chatSwitchTimer = setTimeout(() => {
+        this.updateChatActions();
         const nextChatId = this.getCurrentChatId();
         if (nextChatId !== this.chatId) {
           this.switchToChat(nextChatId);
@@ -1373,6 +1371,9 @@ class WhatsAppAI {
   // insertResponseIntoChat() below are kept intact for future development.
   // Re-introduce the button (and its click listener) once auto-reply is
   // hardened against prompt injection and gets an explicit send confirmation.
+  // The settings only configure AI replies, so their entries here and in
+  // popup.html are hidden too. openSettings() is kept; restore both together,
+  // and point the manifest description back to extDescription.
   setupUI() {
     // Check if UI is already setup
     if (document.getElementById('whatsapp-ai-fab')) {
@@ -1400,7 +1401,6 @@ class WhatsAppAI {
           <button id="export-conversation">${t('menuExport')}</button>
           <button id="load-full-history">${t('menuLoadHistory')}</button>
           <button id="clear-cache">${t('menuClearCache')}</button>
-          <button id="settings">${t('menuSettings')}</button>
         </div>
       `;    document.body.appendChild(fab);
 
@@ -1410,23 +1410,41 @@ class WhatsAppAI {
       const exportBtn = document.getElementById('export-conversation');
       const loadHistoryBtn = document.getElementById('load-full-history');
       const clearCacheBtn = document.getElementById('clear-cache');
-      const settingsBtn = document.getElementById('settings');
 
       if (fabButton) fabButton.addEventListener('click', this.toggleMenu.bind(this));
       if (exportBtn) exportBtn.addEventListener('click', this.exportConversation.bind(this));
       if (loadHistoryBtn) loadHistoryBtn.addEventListener('click', this.loadFullHistory.bind(this));
       if (clearCacheBtn) clearCacheBtn.addEventListener('click', this.clearMessageCache.bind(this));
-      if (settingsBtn) settingsBtn.addEventListener('click', this.openSettings.bind(this));
       
       console.log('WhatsApp AI: UI setup complete');
       this.updateHistorySyncUI();
-      this.showNotification(t('notifyActivated'), 'success');
     } catch (error) {
       console.error('WhatsApp AI: Error setting up event listeners:', error);
     }
   }
 
+  // The conversation panel exists only while a chat is open. The chat id is not
+  // enough: it keeps the last chat after WhatsApp returns to its start screen.
+  hasOpenChat() {
+    return Boolean(document.querySelector(
+      '#main, [data-testid="conversation-panel"], [data-testid="conversation-panel-messages"], .message-in, .message-out'
+    ));
+  }
+
+  updateChatActions() {
+    const available = this.hasOpenChat();
+    // An active sync turns its button into "stop", which must stay usable.
+    const states = [['export-conversation', available], ['load-full-history', available || Boolean(this.historySync?.active)]];
+    for (const [id, enabled] of states) {
+      const button = document.getElementById(id);
+      if (!button || button.disabled === !enabled) continue;
+      button.disabled = !enabled;
+      button.title = enabled ? '' : t('menuNeedsOpenChat');
+    }
+  }
+
   toggleMenu() {
+    this.updateChatActions();
     const menu = document.getElementById('ai-menu');
     menu.style.display = menu.style.display === 'none' ? 'block' : 'none';
   }
@@ -2820,6 +2838,11 @@ class WhatsAppAI {
     sync.count = this.messageCache.size;
     sync.oldestTimestamp = snapshot?.oldestTimestamp || sync.oldestTimestamp || '';
     sync.stage = stage;
+    if (sync.range) {
+      this.showExportProgress(sync.oldestTimestamp
+        ? t('exportLoadingMessagesProgress', [sync.oldestTimestamp])
+        : t('exportLoadingMessages'));
+    }
     this.updateHistorySyncUI();
   }
 
@@ -2827,6 +2850,7 @@ class WhatsAppAI {
     const button = document.getElementById('load-full-history');
     const status = document.getElementById('history-sync-status');
     if (!button || !status) return;
+    this.updateChatActions();
 
     const sync = this.historySync;
     if (!sync?.active) {
@@ -2841,21 +2865,18 @@ class WhatsAppAI {
     button.textContent = sync.stage === 'stopping'
       ? t('historyStopping')
       : t('menuStopHistory');
-    status.hidden = false;
-    status.textContent = sync.stage === 'stopping'
-      ? t('historyStoppingDetail')
-      : t(sync.stage === 'requestingPhone'
-          ? 'historySyncRequestingPhone'
-          : sync.stage === 'waitingPhone'
-            ? 'historySyncWaitingPhone'
-            : sync.stage === 'capturingMedia'
-              ? (sync.range ? 'historySyncCapturingMedia' : 'historySyncCapturingVideo')
-            : sync.stage === 'waiting'
-              ? 'historySyncWaiting'
-              : 'historySyncProgress', [
-          String(sync.count),
-          sync.oldestTimestamp || t('historyDateUnknown')
-        ]);
+    // While stopping, the button label already says so.
+    status.hidden = sync.stage === 'stopping';
+    const statusKeys = {
+      requestingPhone: 'historySyncWaitingPhone',
+      waitingPhone: 'historySyncWaitingPhone',
+      waiting: 'historySyncWaiting',
+      capturingMedia: 'historySyncCapturing'
+    };
+    status.textContent = t(statusKeys[sync.stage] || 'historySyncProgress', [
+      String(sync.count),
+      sync.oldestTimestamp || t('historyDateUnknown')
+    ]);
   }
 
   getChatContainer() {
@@ -3012,25 +3033,17 @@ class WhatsAppAI {
   async loadFullHistory() {
     if (this.historySync?.active) {
       this.cancelHistorySync('user');
-      this.showNotification(t('notifyHistoryStopping'), 'info');
       return;
     }
 
     try {
-      this.showNotification(t('notifyLoadingHistory'), 'info');
       const result = await this.loadAllMessages();
 
       if (result.status === 'complete') {
-        this.showNotification(t('notifyLoadedHistoryDone', [String(result.count)]), 'success');
-        if (result.imageCaptured > 0 || result.videoCaptured > 0) {
-          this.showNotification(t('notifyHistoryMediaKept'), 'info');
-        }
-        if (result.videoCaptured > 0 || result.videoUnavailable > 0) {
-          this.showNotification(t('notifyHistoryVideoCapture', [
-            String(result.videoCaptured),
-            String(result.videoUnavailable)
-          ]), result.videoUnavailable > 0 ? 'info' : 'success');
-        }
+        this.showNotification(
+          this.describeResult(t('notifyLoadedHistoryDone', [String(result.count)]), result.videoUnavailable),
+          result.videoUnavailable > 0 ? 'warning' : 'success'
+        );
       } else if (result.reason === 'user') {
         this.showNotification(t('notifyHistoryStopped', [String(result.count)]), 'info');
       }
@@ -3038,7 +3051,16 @@ class WhatsAppAI {
       console.error('Error loading full history:', error);
       const detail = error instanceof Error && error.message ? `: ${error.message}` : '';
       this.showNotification(`${t('errorLoadHistory')}${detail}`, 'error');
+    } finally {
+      this.clearExportProgress();
     }
+  }
+
+  // One line for the outcome. The archive itself marks every missing item.
+  describeResult(summary, missingItems = 0, incompleteAlbums = 0) {
+    if (missingItems > 0) return summary + t('resultMissingItems', [String(missingItems)]);
+    if (incompleteAlbums > 0) return summary + t('resultIncompleteAlbums', [String(incompleteAlbums)]);
+    return summary;
   }
 
   async clearMessageCache() {
@@ -3114,36 +3136,22 @@ class WhatsAppAI {
           this.cancelHistorySync('range-export');
           await activeSync;
         }
-        this.showNotification(t('notifyLoadingDateRange', [
-          selection.range.startDate,
-          selection.range.endDate
-        ]), 'info');
+        this.showExportProgress(t('exportLoadingMessages'));
         const syncResult = await this.loadAllMessages({ range: selection.range, exportFormat: selection.format });
         if (syncResult.status !== 'complete') {
-          if (syncResult.reason === 'user') {
-            this.showNotification(t('notifyRangeExportStopped'), 'info');
-          }
+          this.showNotification(t('notifyRangeExportStopped'), 'info');
           return;
         }
       }
 
-      this.showNotification(t('notifyCollectingMessages'), 'info');
       // A blank range uses the current cache immediately. A selected range has
       // already completed its bounded, user-requested traversal above.
       const cachedMessages = await this.extractMessages(true); // Pass true for full export
       const messages = this.filterMessagesByDateRange(cachedMessages, selection.range);
       exportMessages = messages;
       if (messages.length === 0) {
-        throw new Error(t('errorNoMessagesInRange'));
-      }
-      const coverage = this.getMessageCoverage(messages);
-      if (selection.range && coverage) {
-        this.showNotification(t('notifyRangeCoverage', [
-          selection.range.startDate,
-          selection.range.endDate,
-          coverage.first.timestamp,
-          coverage.last.timestamp
-        ]), 'info');
+        this.showNotification(t(selection.range ? 'errorNoMessagesInRange' : 'exportCacheEmpty'), 'info');
+        return;
       }
 
       if (selection.format === 'html') {
@@ -3153,22 +3161,19 @@ class WhatsAppAI {
       }
 
       this.clearExportProgress();
-      this.showNotification(t('notifyExportSuccess', [String(messages.length)]), 'success');
-      if (mediaExportSummary?.unavailableVideos) {
-        this.showNotification(t('htmlVideoUnavailableSummary', [String(mediaExportSummary.unavailableVideos)]), 'info');
-      }
-      if (mediaExportSummary?.unavailableAttachments) {
-        this.showNotification(t('htmlAttachmentUnavailableSummary', [String(mediaExportSummary.unavailableAttachments)]), 'warning');
-      }
-      if (mediaExportSummary?.incompleteAlbums) {
-        this.showNotification(t('notifyAlbumIncomplete', [String(mediaExportSummary.incompleteAlbums)]), 'warning');
-      }
+      const missingItems = (mediaExportSummary?.unavailableVideos || 0) + (mediaExportSummary?.unavailableAttachments || 0);
+      const incompleteAlbums = mediaExportSummary?.incompleteAlbums || 0;
+      this.showNotification(
+        this.describeResult(t('notifyExportSuccess', [String(messages.length)]), missingItems, incompleteAlbums),
+        missingItems || incompleteAlbums ? 'warning' : 'success'
+      );
     } catch (error) {
       console.error('Export error:', error);
       this.clearExportProgress();
       const detail = error instanceof Error && error.message ? `: ${error.message}` : '';
       this.showNotification(`${t('errorExport')}${detail}`, 'error');
     } finally {
+      this.clearExportProgress();
       exportMessages.forEach(message => { delete message.exportMedia; delete message.exportFailures; });
       // Whether the export succeeded or failed, the decrypted media persisted
       // for it must not stay on disk. A cancelled dialog skips this on purpose:
@@ -3210,18 +3215,14 @@ class WhatsAppAI {
       modal.innerHTML = `
         <div class="ai-modal-content">
           <div class="export-format-header">
-            <div class="export-format-kicker">${t('exportFormatKicker')}</div>
             <h3>${t('exportFormatTitle')}</h3>
-            <p>${t('exportFormatDesc')}</p>
-            <div class="export-cache-summary">${this.escapeHtml(t('exportCacheSummary', [
-              String(summary.count),
-              summary.range
-            ]))}</div>
+            <div class="export-cache-summary">${this.escapeHtml(summary.count > 0
+              ? t('exportCacheSummary', [String(summary.count), summary.range])
+              : t('exportCacheEmpty'))}</div>
           </div>
           <div class="export-date-range">
             <div class="export-date-range-heading">
               <strong>${t('exportDateRangeTitle')}</strong>
-              <span>${t('exportDateRangeOptional')}</span>
             </div>
             <div class="export-date-fields">
               <label>
@@ -3265,10 +3266,14 @@ class WhatsAppAI {
         String(today.getMonth() + 1).padStart(2, '0'),
         String(today.getDate()).padStart(2, '0')
       ].join('-');
+      modal.querySelector('#export-start-date').value = todayDate;
       modal.querySelector('#export-end-date').value = todayDate;
 
+      const previousFocus = document.activeElement;
       const close = result => {
+        window.whatsappAIEscapeHandler = null;
         if (document.body.contains(modal)) document.body.removeChild(modal);
+        if (previousFocus?.isConnected) previousFocus.focus?.({ preventScroll: true });
         resolve(result);
       };
 
@@ -3279,8 +3284,8 @@ class WhatsAppAI {
         error.hidden = true;
         error.textContent = '';
 
-        // The end date is prefilled with today, so on its own it does not mean
-        // that the user asked for a range.
+        // Both dates are prefilled with today. Clearing the start date is enough
+        // to ask for every cached message instead of a range.
         if (!startDate && endDate === todayDate) {
           close({ format, range: null });
           return;
@@ -3307,6 +3312,12 @@ class WhatsAppAI {
       });
 
       document.body.appendChild(modal);
+      // Take the focus from the chat's input box, so keys typed while the dialog
+      // is open do not reach the conversation behind it.
+      modal.tabIndex = -1;
+      modal.focus({ preventScroll: true });
+      // escape-guard.js calls this instead of letting WhatsApp close the chat.
+      window.whatsappAIEscapeHandler = () => close(null);
     });
   }
 
@@ -4515,7 +4526,7 @@ class WhatsAppAI {
   }
 
   async exportHtmlArchive(messages, range = null, title = this.getConversationTitle()) {
-    this.showNotification(t('notifyPreparingMedia'), 'info');
+    this.showExportProgress(t('exportProcessingMedia'));
     const { assets, mediaByMessage, unavailableVideos, unavailableAttachments, unavailableImagesByMessage, albumStatusByMessage, incompleteAlbums } =
       await this.collectMediaAssets(messages, { includeVideos: true, includeOther: true });
     const zip = new JSZip();
@@ -4707,7 +4718,7 @@ class WhatsAppAI {
   }
 
   async exportWordDocument(messages, range = null, chatTitle = this.getConversationTitle()) {
-    this.showExportProgress(t('wordExportPreparing'));
+    this.showExportProgress(t('exportProcessingMedia'));
     const title = chatTitle || 'WhatsApp Conversation';
     const children = [
       new Paragraph({ text: this.sanitizeWordText(title), heading: HeadingLevel.HEADING_1 }),
@@ -4731,7 +4742,6 @@ class WhatsAppAI {
     }
     const totalImages = candidatesByMessage.reduce((total, entry) => total + entry.media.length, 0);
     let processedImages = 0;
-    let embeddedImages = 0;
     let skippedImages = 0;
     let embeddedBytes = 0;
 
@@ -4777,7 +4787,6 @@ class WhatsAppAI {
           }
           children.push(new Paragraph({ children: [prepared.run] }));
           embeddedBytes += prepared.bytes;
-          embeddedImages++;
         } catch (error) {
           skippedImages++;
           console.warn('Unable to embed image in Word export:', error);
@@ -4800,7 +4809,7 @@ class WhatsAppAI {
       }));
     }
 
-    this.showExportProgress(t('wordExportBuilding', [String(embeddedImages)]));
+    this.showExportProgress(t('wordExportBuilding'));
     await this.sleep(50);
     const wordDocument = new Document({ sections: [{ children }] });
     // toBlob is docx's browser-native path and avoids holding both a large
@@ -5486,12 +5495,23 @@ Your response:`;
     });
   }
 
+  // All notifications share one stack, so simultaneous ones never overlap.
+  getNotificationStack() {
+    let stack = document.getElementById('ai-notification-stack');
+    if (!stack) {
+      stack = document.createElement('div');
+      stack.id = 'ai-notification-stack';
+      document.body.appendChild(stack);
+    }
+    return stack;
+  }
+
   showExportProgress(message) {
     let notification = this.exportProgressNotification;
     if (!notification || !document.body.contains(notification)) {
       notification = document.createElement('div');
       notification.className = 'ai-notification ai-notification-info ai-export-progress';
-      document.body.appendChild(notification);
+      this.getNotificationStack().appendChild(notification);
       this.exportProgressNotification = notification;
       requestAnimationFrame(() => notification.classList.add('show'));
     }
@@ -5510,21 +5530,14 @@ Your response:`;
     const notification = document.createElement('div');
     notification.className = `ai-notification ai-notification-${type}`;
     notification.textContent = message;
-    
-    document.body.appendChild(notification);
-    
-    setTimeout(() => {
-      notification.classList.add('show');
-    }, 100);
-    
+    this.getNotificationStack().appendChild(notification);
+
+    setTimeout(() => notification.classList.add('show'), 100);
+    const visibleMs = type === 'warning' || type === 'error' ? 6000 : 3000;
     setTimeout(() => {
       notification.classList.remove('show');
-      setTimeout(() => {
-        if (document.body.contains(notification)) {
-          document.body.removeChild(notification);
-        }
-      }, 300);
-    }, 3000);
+      setTimeout(() => notification.remove(), 300);
+    }, visibleMs);
   }
 }
 
